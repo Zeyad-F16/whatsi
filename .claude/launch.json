@@ -1,0 +1,18 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "whatsi-dashboard",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["server.js"],
+      "port": 3050
+    },
+    {
+      "name": "whatsi-dashboard-test",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["server.js"],
+      "env": { "DASHBOARD_PORT": "3060", "QC_SWEEP_MINUTES": "0" },
+      "port": 3060
+    }
+  ]
+}

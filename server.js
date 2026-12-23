@@ -289,6 +289,9 @@ app.post('/api/generate-report', authenticateRequest, async (req, res) => {
         }
       } else if (allowedAccounts.length === 1) {
         accountId = allowedAccounts[0];
+      } else {
+        // بدون accountId كان الطلب يرجع تقرير كل الخطوط (حتى غير المصرح بها) ويدفع تحليلًا كاملًا.
+        return res.status(400).json({ success: false, error: 'اختر خط المبيعات المطلوب استخراج تقريره' });
       }
     }
 
@@ -316,7 +319,7 @@ app.get('/api/messages-preview', authenticateRequest, async (req, res) => {
 });
 
 // 3.9. فحص اتصال Gemini API
-app.get('/api/test-gemini', authenticateRequest, async (req, res) => {
+app.get('/api/test-gemini', authenticateRequest, requireBoardMember, async (req, res) => {
   try {
     const result = await reportService.testGeminiConnection();
     res.json(result);
@@ -381,6 +384,11 @@ app.get('/api/customer-brief', authenticateRequest, async (req, res) => {
   try {
     const { chatId } = req.query;
     if (!chatId) return res.status(400).json({ success: false, error: 'chatId مطلوب' });
+    const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+    if (allowedAccounts) {
+      const visible = await reportService.getChatMessages({ chatId, limit: 1, allowedAccountIds: allowedAccounts });
+      if (!visible.length) return res.status(403).json({ success: false, error: 'غير مصرح لك بهذه المحادثة' });
+    }
     const profile = await reportService.getCustomerBrief(chatId);
     res.json({ success: true, profile });
   } catch (err) {
@@ -393,7 +401,10 @@ app.post('/api/customer-brief', authenticateRequest, async (req, res) => {
   try {
     const { chatId, accountId, force } = req.body;
     if (!chatId) return res.status(400).json({ success: false, error: 'chatId مطلوب' });
-    const result = await reportService.generateOrUpdateCustomerBrief({ chatId, accountId, force: Boolean(force) });
+    const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+    const result = await reportService.generateOrUpdateCustomerBrief({
+      chatId, accountId, force: Boolean(force) && Boolean(req.user.isBoardMember), allowedAccountIds: allowedAccounts
+    });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -409,6 +420,80 @@ app.post('/api/daily-briefs-sync', authenticateRequest, requireBoardMember, asyn
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// 3.15.1. لوحة QC: متوسط درجات كل سيلز وأكثر المخالفات تكرارًا وأضعف الشاتات (من تقييم كل شات)
+app.get('/api/qc-summary', authenticateRequest, async (req, res) => {
+  try {
+    const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+    const summary = await reportService.getQcSummary({ days: req.query.days, allowedAccountIds: allowedAccounts });
+    res.json({ success: true, summary });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3.15.0. بطاقات التقرير: تقييم كل شات نشط في الفترة
+function allowedAccountsFor(req) {
+  return req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+}
+
+app.get('/api/qc-chats', authenticateRequest, async (req, res) => {
+  try {
+    const options = { days: req.query.days, accountId: req.query.accountId || null, allowedAccountIds: allowedAccountsFor(req) };
+    const [chats, pending] = await Promise.all([reportService.getQcChats(options), reportService.countPendingQc(options)]);
+    // أول ما حد يفتح التقرير: نقيّم الشاتات المتغيرة في الخلفية (مرة واحدة في نفس الوقت).
+    if (pending > 0 && req.query.refresh !== '0') reportService.refreshQcForPeriod({ days: req.query.days });
+    res.json({ success: true, chats, pending });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3.15.0.1. تصدير كل الرسايل والفويسات، أو تقييمات الشاتات، كملف CSV يفتح في Excel
+app.get('/api/export/:kind', authenticateRequest, async (req, res) => {
+  const kind = req.params.kind;
+  if (!['messages', 'qc'].includes(kind)) return res.status(404).json({ success: false, error: 'نوع تصدير غير معروف' });
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="whatsi-${kind}-${stamp}.csv"`);
+  try {
+    const options = { days: req.query.days ? Number(req.query.days) : (kind === 'qc' ? 3650 : null), accountId: req.query.accountId || null, allowedAccountIds: allowedAccountsFor(req) };
+    if (kind === 'messages') await reportService.exportMessagesCsv(chunk => res.write(chunk), options);
+    else await reportService.exportQcCsv(chunk => res.write(chunk), options);
+    res.end();
+  } catch (err) {
+    console.error('[Export] failed:', err.message);
+    if (!res.headersSent) res.status(500).json({ success: false, error: err.message });
+    else res.end();
+  }
+});
+
+// 3.15.0.2. تقييم كل الشاتات القديمة اللي اتسحبت (أعضاء مجلس الإدارة فقط)
+app.post('/api/qc-backfill', authenticateRequest, (req, res) => {
+  if (!req.user.isBoardMember) return res.status(403).json({ success: false, error: 'متاح لأعضاء مجلس الإدارة فقط' });
+  res.json({ success: true, state: reportService.startQcBackfill({ days: Number(req.body?.days) || 365 }) });
+});
+app.get('/api/qc-backfill', authenticateRequest, (req, res) => {
+  res.json({ success: true, state: reportService.getQcBackfillState() });
+});
+
+// 3.15.1.1. أسئلة الطلاب اللي ملهاش إجابة (أو إجابتها مش في الـ Playbook)
+app.get('/api/unanswered-questions', authenticateRequest, async (req, res) => {
+  try {
+    const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+    const questions = await reportService.getUnansweredQuestions({
+      days: req.query.days, allowedAccountIds: allowedAccounts, onlyMissingFromPlaybook: req.query.missing === '1'
+    });
+    res.json({ success: true, questions });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3.15.2. حالة موديلات Gemini (متاح / في فترة راحة) للمراقبة
+app.get('/api/model-status', authenticateRequest, requireBoardMember, (req, res) => {
+  res.json({ success: true, models: reportService.getModelStatus() });
 });
 
 // 3.16. قناة البث اللحظي للرسائل الجديدة عبر Server-Sent Events (SSE)
@@ -521,6 +606,14 @@ function scheduleDailyBriefsRunner() {
       console.error('[Scheduler] خطأ في مجدول بريفات الطلاب:', e.message);
     }
   }, 10 * 60 * 1000);
+
+  // تقييم QC مستمر لكل شات هدأ (كل QC_SWEEP_MINUTES دقيقة، 0 = إيقاف). شات بدون جديد لا يكلّف شيئًا.
+  const sweepMinutes = Number(process.env.QC_SWEEP_MINUTES ?? 15);
+  if (sweepMinutes > 0) {
+    setInterval(() => {
+      reportService.runChatQcSweep().catch(err => console.error('[ChatQC] خطأ في دورة التقييم:', err.message));
+    }, sweepMinutes * 60 * 1000);
+  }
 }
 
 // Fallback للصفحة الرئيسية

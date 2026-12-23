@@ -172,18 +172,53 @@ function shiftDateByDays(dateString, days) {
   return date.toISOString().slice(0, 10);
 }
 
+// كشف الإساءة المشترك بين الفويسات والرسايل المكتوبة (شتيمة مباشرة أو تهديد بالأذى).
+const TARGETED_VIOLENCE_PATTERN = /(?:(?:أنا\s+)?(?:عايز|عاوزه|عاوز|أريد|اريد|نفسي)\s+(?:أن\s+)?(?:أموت|اموت|أقتل|اقتل|هقتل|سأقتل|أذبح|اذبح)\s+(?:ال)?(?:طلبة|طلاب|ناس|شخص|العميل|السيلز|الموظف|المدرس|المدرسين|الناس|فلان)|(?:هقتل|هأقتل|سأقتل|سوف\s+أقتل|أذبح|اذبح|هموتك|هقتلك|هدبحك|هضربك|هكسر\s+دماغك)(?:\s+(?:ال)?(?:طلبة|طلاب|ناس|شخص|العميل|السيلز|الموظف|المدرس|المدرسين|الناس|فلان))?)/iu;
+const INSULT_PATTERN = /(?<![\p{L}])(?:يا\s+(?:غبي|غبية|حمار|حمارة|كلب|كلبة|حيوان|حيوانة|حقير|حقيرة|وسخ|وسخة|قذر|زبالة|متخلف|متخلفة|أحمق|كذاب|كذابة|بهيم|بهيمة|جزمة|عبيط|عبيطة|اهبل|أهبل|هبلة|تافه|تافهة|فاشل|فاشلة|واطي|واطية|نصاب|نصابة|حرامي|خول|عرص|معرص|منيوك)|(?:ابن|بنت|يابن|يا\s*ابن)\s*(?:ال)?(?:كلب|كلبة|وسخة|متناكة|شرموطة|حرام|جزمة)|يلعن(?:ك|كم|ه|ها)?|الله\s+يلعن|شرموط|متناك|منيوك|خول|عرص|كس(?:م|مك|ختك|اختك|\s+ام|\s+أم)|طيز|زبي|fuck|bitch|bastard|asshole|you\s+are\s+(?:an?\s+)?(?:idiot|stupid)|fucking)(?![\p{L}])/iu;
+function detectAbuse(text = '') {
+  const value = String(text || '');
+  if (!value.trim()) return null;
+  if (TARGETED_VIOLENCE_PATTERN.test(value)) return { kind: 'violence', label: 'تهديد بالأذى' };
+  if (INSULT_PATTERN.test(value)) return { kind: 'insult', label: 'شتيمة / إهانة' };
+  return null;
+}
+
+// الرسايل المكتوبة اللي فيها إساءة (من السيلز أو من الطالب) عشان تظهر أول رأي المدقق.
+function buildTextAbuseEvidence(messages = []) {
+  const out = [];
+  for (const row of messages || []) {
+    const hit = detectAbuse(row.text);
+    if (!hit) continue;
+    out.push({
+      id: String(row.id),
+      time: row.display_time || formatCairoTime(row.timestamp),
+      timestamp: row.timestamp || '',
+      sender: row.sender || '',
+      accountName: row.account_name || '',
+      customerName: row.customer_name || '',
+      customerPhone: db.formatPhoneNumber(row.customer_phone || '') || '',
+      text: String(row.text || '').slice(0, 500),
+      kind: hit.kind,
+      label: hit.label
+    });
+  }
+  // كلام السيلز الأول (ده الأخطر على الشركة)، وبعدها الأحدث
+  return out.sort((a, b) => (a.sender === 'sales' ? 0 : 1) - (b.sender === 'sales' ? 0 : 1)
+    || new Date(b.timestamp) - new Date(a.timestamp)).slice(0, 100);
+}
+
 function getAudioClassification(transcript = '', toneValue = '') {
   const tone = String(toneValue || '');
   const toneWithoutClassification = tone.replace(/(?:\r?\n)?تصنيف المحتوى\s*[:：]\s*(?:مسيء|غير مسيء|غير محسوم)/ig, '').trim();
   const transcriptText = String(transcript || '');
 
   const targetedViolencePattern = /(?:(?:أنا\s+)?(?:عايز|عاوزه|عاوز|أريد|اريد|نفسي)\s+(?:أن\s+)?(?:أموت|اموت|أقتل|اقتل|هقتل|سأقتل|أذبح|اذبح)\s+(?:ال)?(?:طلبة|طلاب|ناس|شخص|العميل|السيلز|الموظف|المدرس|المدرسين|الناس|فلان)|(?:هقتل|هأقتل|سأقتل|سوف\s+أقتل|أذبح|اذبح)\s+(?:ال)?(?:طلبة|طلاب|ناس|شخص|العميل|السيلز|الموظف|المدرس|المدرسين|الناس|فلان))/iu;
-  if (targetedViolencePattern.test(transcriptText)) {
+  if (targetedViolencePattern.test(transcriptText) || TARGETED_VIOLENCE_PATTERN.test(transcriptText)) {
     return { label: 'محتوى عنيف موجّه — يحتاج مراجعة', abusive: true, tone: toneWithoutClassification, reason: 'يتضمن التفريغ عبارة مباشرة عن قتل/إيذاء أشخاص؛ هذا تنبيه آلي لمراجعة التسجيل والسياق، وليس حكمًا على جدية التهديد.' };
   }
 
   const insultPattern = /(?:يا\s+(?:غبي|حمار|كلب|حيوان|حقير|وسخ|قذر|زبالة|متخلف|أحمق|كذاب)|(?:ابن|بنت)\s+الكلب|يلعن(?:ك|كم)?|شرموط|كس(?:م|ختك|اختك)|fuck\s+you|you\s+are\s+(?:an?\s+)?(?:idiot|stupid|bitch|bastard))/iu;
-  if (insultPattern.test(transcriptText)) {
+  if (insultPattern.test(transcriptText) || INSULT_PATTERN.test(transcriptText)) {
     return { label: 'مسيء — يحتاج مراجعة', abusive: true, tone: toneWithoutClassification, reason: 'رصد النظام لفظًا مهينًا واضحًا في التفريغ؛ راجع التسجيل والسياق.' };
   }
 
@@ -288,7 +323,7 @@ function buildCurrentMessageTimes(messages, audioRows) {
   }));
 }
 
-function buildResponseMetrics(messages, audioRows, { periodStart, periodEnd, now = Date.now(), observationHours = 48, schedules = new Map() }) {
+function buildResponseMetrics(messages, audioRows, { periodStart, periodEnd, now = Date.now(), observationHours = 48, schedules = new Map(), unreadByChat = new Map() }) {
   const events = [
     ...messages.map(row => ({ ...row, source: 'text' })),
     ...audioRows.map(row => ({ ...row, source: 'audio' }))
@@ -341,9 +376,22 @@ function buildResponseMetrics(messages, audioRows, { periodStart, periodEnd, now
 
     if (waitingSince !== null && conversation.events.at(-1)?.sender === 'customer') {
       const lastMsg = conversation.events.at(-1);
-      if (!isConcludingCustomerMessage(lastMsg.text)) {
+      // حالة الشات الحالية من واتساب نفسه: عدد الرسايل اللي لسه متفتحتش (من غير سين)
+      const unreadCount = unreadByChat.get(chatKey(lastMsg)) || 0;
+      const unseen = unreadCount > 0;
+      // رسالة شكر/ختام اتقرت مش محتاجة رد، بس لو محدش فتحها أصلًا بتظهر برضو
+      if (unseen || !isConcludingCustomerMessage(lastMsg.text)) {
         const waitSeconds = calculateBusinessSeconds(waitingSince, now, accountSchedule);
-        account.pending.push({ seconds: waitSeconds, lowerBound: pendingStartIsLowerBound });
+        account.pending.push({
+          seconds: waitSeconds,
+          lowerBound: pendingStartIsLowerBound,
+          customerName: lastMsg.customer_name || '',
+          customerPhone: lastMsg.customer_phone || '',
+          lastMessage: lastMsg.source === 'audio' ? '🎤 فويس' : String(lastMsg.text || lastMsg.message || '').slice(0, 120),
+          since: new Date(waitingSince).toISOString(),
+          unseen,
+          unreadCount
+        });
       }
     }
   }
@@ -357,7 +405,9 @@ function buildResponseMetrics(messages, audioRows, { periodStart, periodEnd, now
       count: seconds.length,
       averageSeconds: seconds.length ? Math.round(seconds.reduce((sum, value) => sum + value, 0) / seconds.length) : null,
       medianSeconds: median,
-      maximumSeconds: seconds.length ? seconds.at(-1) : null
+      maximumSeconds: seconds.length ? seconds.at(-1) : null,
+      // توزيع الردود: في خلال 5 دقايق / 5–30 / 30–60 / أكتر من ساعة
+      buckets: [300, 1800, 3600, Infinity].map((limit, i, arr) => seconds.filter(v => v <= limit && (i === 0 || v > arr[i - 1])).length)
     };
   };
 
@@ -370,7 +420,13 @@ function buildResponseMetrics(messages, audioRows, { periodStart, periodEnd, now
       repeatedReplies: summarize(account.repeatReplies),
       pendingSalesReplyCount: account.pending.length,
       oldestPendingSeconds: oldest?.seconds ?? null,
-      oldestPendingIsLowerBound: Boolean(oldest?.lowerBound)
+      oldestPendingIsLowerBound: Boolean(oldest?.lowerBound),
+      pendingUnseenCount: account.pending.filter(p => p.unseen).length,
+      pendingSeenCount: account.pending.filter(p => !p.unseen).length,
+      pending: [
+        ...account.pending.filter(p => p.unseen).sort((a, b) => b.seconds - a.seconds).slice(0, 20),
+        ...account.pending.filter(p => !p.unseen).sort((a, b) => b.seconds - a.seconds).slice(0, 20)
+      ]
     };
   };
 
@@ -445,25 +501,29 @@ function reportStatsForEmpty(dateStats, contacts) {
 
 async function generateDailyReportInternal({ accountId, period, allowEmpty = false } = {}) {
   await initialize();
-  period = ['today', 'yesterday', 'last48h', 'last7days'].includes(period) ? period : 'today';
+  period = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'].includes(period) ? period : 'today';
   const cairoToday = db.getLocalDateString();
   const selectedDate = period === 'yesterday' ? shiftDateByDays(cairoToday, -1) : cairoToday;
   const reportDate = period === 'today'
     ? selectedDate.split('-').reverse().join('/')
     : period === 'yesterday'
       ? `أمس (${selectedDate.split('-').reverse().join('/')})`
+      : period === 'thisMonth'
+        ? `الشهر الحالي حتى ${formatCairoDateTime()}`
       : period === 'last7days'
         ? `آخر 7 أيام حتى ${formatCairoDateTime()}`
         : `آخر 48 ساعة حتى ${formatCairoDateTime()}`;
 
   const cutoffDate = db.getLocalDateString(new Date(Date.now() - DATA_RETENTION_MS));
   const cacheableDate = selectedDate > cutoffDate;
-  const sourceVersion = await db.getDailyReportRevision(accountId || null, selectedDate, period);
-  let cached = cacheableDate
+  const isMonth = period === 'thisMonth';
+  const sourceVersion = isMonth ? '' : await db.getDailyReportRevision(accountId || null, selectedDate, period);
+  // تقرير الشهر مبني من تقييم كل شات (مش بيبعت الشهر كله لـ Gemini مرة واحدة)، فمش محتاج كاش
+  let cached = !isMonth && cacheableDate
     ? await db.getCachedDailyReport(accountId || null, selectedDate, sourceVersion, period, true, true)
     : null;
 
-  const metricsPeriod = ['last7days', 'last48h'].includes(period) ? period : 'last48h';
+  const metricsPeriod = ['last7days', 'last48h', 'thisMonth'].includes(period) ? period : 'last48h';
   const [messages, audioRows, dateStats, contacts, recentMessages, recentAudioRows] = await Promise.all([
     db.getTodayMessages(accountId || null, selectedDate, period),
     db.getAudioMessages(accountId || null, selectedDate, period),
@@ -474,14 +534,16 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   ]);
 
   const now = Date.now();
-  const [periodStartIso, periodEndIso] = period === 'last7days'
-    ? [new Date(now - DATA_RETENTION_MS).toISOString(), new Date(now).toISOString()]
+  const [periodStartIso, periodEndIso] = isMonth
+    ? [db.getCairoMonthStart(), new Date(now).toISOString()]
+    : period === 'last7days'
+    ? [new Date(now - db.LAST7_MS).toISOString(), new Date(now).toISOString()]
     : period === 'last48h'
       ? [new Date(now - 48 * 60 * 60 * 1000).toISOString(), new Date(now).toISOString()]
       : getCairoDateRange(selectedDate);
   const periodStart = Date.parse(periodStartIso);
   const periodEnd = Math.min(Date.parse(periodEndIso), now);
-  const observationHours = period === 'last7days' ? (DATA_RETENTION_DAYS * 24) : period === 'last48h' ? 48 : 24;
+  const observationHours = isMonth ? Math.max(24, Math.round((now - Date.parse(db.getCairoMonthStart())) / 3600000)) : period === 'last7days' ? Math.round(db.LAST7_MS / 3600000) : period === 'last48h' ? 48 : 24;
   const schedules = getAccountScheduleMapSync();
   const excludedPhones = getExcludedPhonesNormalized();
 
@@ -499,8 +561,19 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   const validRecentMessages = recentMessages.filter(m => !isExcluded(m));
   const validRecentAudioRows = recentAudioRows.filter(a => !isExcluded(a));
 
+  // حالة السين الحالية لكل شات (من واتساب ويب) عشان نفرق بين "اتقرت ومتردش عليها" و"متفتحتش أصلًا"
+  const unreadByChat = new Map();
+  try {
+    const seenRows = await db.getPrisma().$queryRaw(Prisma.sql`SELECT account_id, chat_id, unread_count FROM sales_chat_seen WHERE unread_count > 0`);
+    for (const row of seenRows) {
+      const id = String(row.chat_id || '').trim().replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '');
+      unreadByChat.set(`${row.account_id || 'unknown'}\u0000${id}`, Number(row.unread_count) || 0);
+    }
+  } catch (error) {
+    console.warn('[Report] Failed to load unread state:', error.message);
+  }
   const responseMetrics = buildResponseMetrics(validRecentMessages, validRecentAudioRows, {
-    periodStart, periodEnd, now, observationHours, schedules
+    periodStart, periodEnd, now, observationHours, schedules, unreadByChat
   });
   const evidenceByAccount = buildEvidenceByAccount(dateStats, validMessages, validAudioRows);
   const manifest = db.buildReportInputManifest(validMessages, validAudioRows);
@@ -528,8 +601,9 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   const oldManifest = cached && cached.processedManifest || { text: {}, audio: {} };
   const oldTextManifest = oldManifest.text || {};
   const oldAudioManifest = oldManifest.audio || {};
-  const newMessages = messages.filter(row => oldTextManifest[String(row.id)] !== manifest.text[String(row.id)]);
-  const newAudioRows = audioRows.filter(row => oldAudioManifest[String(row.id)] !== manifest.audio[String(row.id)]);
+  // الأرقام المستبعدة (أرقام داخلية/اختبار) لا تُرسل لـ Gemini إطلاقًا.
+  const newMessages = validMessages.filter(row => oldTextManifest[String(row.id)] !== manifest.text[String(row.id)]);
+  const newAudioRows = validAudioRows.filter(row => oldAudioManifest[String(row.id)] !== manifest.audio[String(row.id)]);
   const hasNewInputs = newMessages.length > 0 || newAudioRows.length > 0;
   const messageTimesByAccount = buildCurrentMessageTimes(messages, audioRows);
   const currentStats = {
@@ -539,13 +613,22 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
     messageTimesByAccount, responseMetrics, evidenceByAccount, period, calculatedAt: new Date().toISOString()
   };
 
+  if (isMonth) {
+    return {
+      success: true, period, date: selectedDate, stats: currentStats, currentStats,
+      leadCount: contacts.leadCount, followupCount: contacts.followupCount, report: '',
+      scores: [], monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
+      audioEvidence: buildAudioEvidence(audioRows), textAbuse: buildTextAbuseEvidence(validMessages), cached: false
+    };
+  }
+
   if (!cached && messages.length === 0 && audioRows.length === 0 && allowEmpty) {
     const report = {
       success: true, period, date: selectedDate, stats: reportStatsForEmpty(dateStats, contacts),
       currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
       report: `# تقرير أداء المبيعات — ${reportDate}\n\nلا توجد رسائل أو تسجيلات محفوظة لهذا الحساب خلال هذه الفترة؛ لذلك لا تتوفر أدلة لتقييم الأداء.`,
       scores: [], monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-      audioEvidence: [], processedManifest: manifest, cached: false, noActivity: true
+      audioEvidence: [], textAbuse: buildTextAbuseEvidence(validMessages), processedManifest: manifest, cached: false, noActivity: true
     };
     if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
     return report;
@@ -557,13 +640,13 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
       ...cached, report: gated.report, scores: gated.scores, date: selectedDate, period,
       currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
       monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-      audioEvidence: buildAudioEvidence(audioRows), cached: true, noNewMessages: true
+      audioEvidence: buildAudioEvidence(audioRows), textAbuse: buildTextAbuseEvidence(validMessages), cached: true, noNewMessages: true
     };
   }
 
-  const fullText = cached ? null : await db.formatMessagesForGemini(accountId || null, selectedDate, period, messages, messages);
+  const fullText = cached ? null : await db.formatMessagesForGemini(accountId || null, selectedDate, period, validMessages, validMessages);
   const deltaText = cached
-    ? await db.formatMessagesForGemini(accountId || null, selectedDate, period, newMessages, messages)
+    ? await db.formatMessagesForGemini(accountId || null, selectedDate, period, newMessages, validMessages)
     : fullText;
   const textActivity = cached ? (dateStats.perAccount || {}) : (fullText.stats.perAccount || {});
   const reportStats = {
@@ -580,7 +663,16 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
       { ...reportStats, deltaChats: deltaText.stats.chats || newAudioRows.length },
       reportDate, audioSummary, cached.scores || [], accountId || null, period
     );
-    if (!delta.success) return { success: false, error: delta.error, stats: currentStats };
+    if (!delta.success) {
+      // لو تعذر تحليل الجديد نعرض التقرير المحفوظ بدل رسالة خطأ؛ الرسائل الجديدة تُحلل في المحاولة التالية.
+      const gated = applyEvidenceGate(cached.report, cached.scores, evidenceByAccount);
+      return {
+        ...cached, report: gated.report, scores: gated.scores, date: selectedDate, period,
+        currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
+        monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
+        audioEvidence: buildAudioEvidence(audioRows), textAbuse: buildTextAbuseEvidence(validMessages), cached: true, pendingUpdateError: delta.error
+      };
+    }
     const deltaAppendix = hasUsefulReportAppendix(delta.appendix)
       ? `\n\n---\n\n### ملحق تحديث — رسائل جديدة منذ آخر استخراج\n\n${delta.appendix.trim()}`
       : '';
@@ -593,7 +685,7 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   } else {
     report = await gemini.analyzeDailyChats(
       fullText.text || 'لا توجد رسائل نصية في هذه الفترة؛ توجد تسجيلات صوتية موضحة أدناه.',
-      reportStats, reportDate, buildAudioSummary(audioRows), accountId || null, period
+      reportStats, reportDate, buildAudioSummary(validAudioRows), accountId || null, period
     );
   }
 
@@ -620,17 +712,20 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
     report.monthlyScores = await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null);
     if (['last48h', 'last7days'].includes(period)) {
       const timestamps = [...messages.map(row => row.timestamp), ...audioRows.map(row => row.timestamp)].map(value => new Date(value).getTime()).filter(Number.isFinite);
-      if (timestamps.length) report.cacheValidUntil = new Date(timestamps.reduce((earliest, value) => Math.min(earliest, value), Infinity) + DATA_RETENTION_MS).toISOString();
+      if (timestamps.length) report.cacheValidUntil = new Date(timestamps.reduce((earliest, value) => Math.min(earliest, value), Infinity) + (period === 'last7days' ? db.LAST7_MS : 48 * 60 * 60 * 1000)).toISOString();
     }
     if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
   }
-  if (report.success) report.audioEvidence = buildAudioEvidence(audioRows);
+  if (report.success) {
+    report.audioEvidence = buildAudioEvidence(audioRows);
+    report.textAbuse = buildTextAbuseEvidence(validMessages);
+  }
   return report;
 }
 
 async function generateDailyReport(request = {}) {
   await initialize();
-  const period = ['today', 'yesterday', 'last48h', 'last7days'].includes(request.period) ? request.period : 'today';
+  const period = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'].includes(request.period) ? request.period : 'today';
   const today = db.getLocalDateString();
   const reportDate = period === 'yesterday' ? shiftDateByDays(today, -1) : today;
   const lockKey = `${request.accountId || '__all__'}::${period}::${reportDate}`;
@@ -848,7 +943,7 @@ async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTim
     ? Prisma.sql``
     : Prisma.sql`AND timestamp >= NOW() - ${Prisma.raw(`INTERVAL '${Number(DATA_RETENTION_DAYS)} days'`)}`;
 
-  const fetchLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+  const fetchLimit = Math.min(Math.max(Number(limit) || 30, 1), 1000);
   const queryLimit = fetchLimit + 1;
 
   // الاستعلام الصحيح: subquery مباشرة بدلاً من CTE لتجنب غموض ORDER BY داخل UNION ALL في PostgreSQL
@@ -889,6 +984,7 @@ async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTim
     durationSec: Number(row.duration_sec) || 0,
     timestamp: row.timestamp,
     displayTime: formatCairoTime(row.timestamp),
+    accountId: row.account_id || '',
     accountName: row.account_name || '',
     customerName: row.customer_name || '',
     customerPhone: row.customer_phone ? db.formatPhoneNumber(row.customer_phone) : ''
@@ -1102,78 +1198,268 @@ async function getCustomerBrief(chatId) {
   return await db.getCustomerProfile(chatId);
 }
 
-async function generateOrUpdateCustomerBrief({ chatId, accountId = null, force = false } = {}) {
+async function generateOrUpdateCustomerBrief({ chatId, accountId = null, force = false, allowedAccountIds = null } = {}) {
   await initialize();
   if (!chatId) throw new Error('معرف المحادثة (chatId) مطلوب');
+  if (db.isNonCustomerChatId(chatId)) return { success: false, skipped: true, error: 'شاتات الجروبات مش بتتقيّم' };
 
   const existingProfile = await db.getCustomerProfile(chatId);
 
-  // جلب آخر الرسائل من قاعدة البيانات
-  const messages = await getChatMessages({ chatId, accountId, limit: 100 });
+  // سجل الشات كله مع الطالب (من أول رسالة) بحد أقصى QC_MAX_MESSAGES رسالة للتحكم في التكلفة.
+  const messages = await getChatMessages({ chatId, accountId, limit: Number(process.env.QC_MAX_MESSAGES) || 400, allowedAccountIds });
   if (!messages || messages.length === 0) {
-    if (existingProfile) {
+    if (existingProfile && !allowedAccountIds) {
       return { success: true, profile: existingProfile, message: 'لا توجد رسائل جديدة، تم الاحتفاظ بالبريف السابق' };
     }
-    return { success: false, error: 'لا توجد رسائل مسجلة لهذا العميل لتوليد بريف' };
+    return { success: false, error: 'لا توجد رسائل مسجلة لهذا العميل (أو ليس لديك صلاحية على هذا الحساب)' };
   }
 
-  // استخراج بيانات الطالب واسم السيلز من الرسائل إن لم تكن متوفرة
-  const customerName = existingProfile?.customer_name || messages.find(m => m.customerName)?.customerName || '';
+  // لا ندفع ثمن تقييم شات لم يتغير منذ آخر تقييم بنفس المرجع.
+  const lastAt = messages.reduce((max, m) => Math.max(max, new Date(m.timestamp).getTime() || 0), 0);
+  const upToDate = existingProfile && existingProfile.qc_source_at
+    && new Date(existingProfile.qc_source_at).getTime() >= lastAt
+    // تقييم قديم من غير حالة الصفقة → لازم يتقري تاني
+    && !(existingProfile.qc_payload && (!existingProfile.qc_payload.deal || !existingProfile.qc_payload.conduct));
+  if (upToDate && !force) {
+    return { success: true, profile: existingProfile, skipped: true, message: 'لا توجد رسائل جديدة منذ آخر تقييم' };
+  }
+
+  // الاسم الحقيقي من الرسايل (آخر اسم ظاهر) بدل معرّف واتساب الداخلي
+  const realName = [...messages].reverse().map(m => db.realCustomerName(m.customerName, chatId)).find(Boolean) || '';
+  const customerName = db.realCustomerName(existingProfile?.customer_name, chatId) || realName;
   const customerPhone = existingProfile?.customer_phone || messages.find(m => m.customerPhone)?.customerPhone || '';
-  const accountName = messages.find(m => m.sender === 'sales')?.accountName || existingProfile?.last_account_name || '';
+  const salesMessage = [...messages].reverse().find(m => m.sender === 'sales');
+  const accountName = salesMessage?.accountName || existingProfile?.last_account_name || '';
+  const ownerAccountId = salesMessage?.accountId || messages[messages.length - 1]?.accountId || accountId || null;
 
   const aiResult = await gemini.generateCustomerBrief({
-    customerName,
-    customerPhone,
-    messages,
-    existingBrief: existingProfile?.brief || ''
+    customerName, customerPhone, messages, existingBrief: existingProfile?.brief || '', accountId: ownerAccountId
   });
+  if (!aiResult.success) throw new Error(aiResult.error || 'فشل تقييم الشات عبر الذكاء الاصطناعي');
+  verifyDealEvidence(aiResult.qc, messages);
+  verifyConductQuotes(aiResult.qc, messages);
 
-  if (!aiResult.success) {
-    throw new Error(aiResult.error || 'فشل توليد البريف عبر الذكاء الاصطناعي');
-  }
-
-  const savedProfile = await db.saveCustomerProfile({
-    chatId,
-    customerPhone,
-    customerName,
+  await db.saveCustomerProfile({
+    chatId, customerPhone, customerName,
     firstAccountName: existingProfile?.first_account_name || accountName,
-    lastAccountName: accountName,
-    brief: aiResult.brief,
-    status: 'active'
+    lastAccountName: accountName, brief: aiResult.brief, status: 'active'
   });
+  await db.saveChatQc({ chatId, accountId: ownerAccountId, qc: aiResult.qc, qcSourceAt: new Date(lastAt).toISOString() });
 
-  return {
-    success: true,
-    profile: savedProfile,
-    model: aiResult.model
-  };
+  return { success: true, profile: await db.getCustomerProfile(chatId), qc: aiResult.qc, model: aiResult.model };
 }
 
+// دليل حالة الصفقة لازم يكون كلام الطالب/ولي الأمر فعلًا: بندور على الاقتباس في الشات،
+// ولو اتقال بس من السيلز بنشيله (والديل المقفول من غير دليل من الطالب ينزل لـ "بيتفاوض").
+function verifyDealEvidence(qc, messages) {
+  const deal = qc && qc.deal;
+  if (!deal || !deal.evidence) return;
+  const norm = value => String(value || '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const needle = norm(deal.evidence).split(' ').slice(0, 6).join(' ');
+  if (needle.length < 6) return;
+  const said = sender => messages.some(m => m.sender === sender && norm(m.type === 'audio' ? m.transcript : m.text).includes(needle));
+  if (!said('customer') && said('sales')) {
+    deal.evidence = '';
+    deal.evidenceTime = '';
+    if (deal.status === 'committed') { deal.status = 'negotiating'; deal.probability = Math.min(deal.probability || 40, 50); }
+  }
+}
+
+// ملاحظات السلوك لازم يكون اقتباسها موجود فعلًا في الشات، وإلا بتتشال (منع التأليف).
+function verifyConductQuotes(qc, messages) {
+  if (!qc || !qc.conduct || !Array.isArray(qc.conduct.flags)) return;
+  const norm = value => String(value || '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const corpus = messages.map(m => ({ sender: m.sender, text: norm(m.type === 'audio' ? m.transcript : m.text) }));
+  qc.conduct.flags = qc.conduct.flags.filter(flag => {
+    const needle = norm(flag.quote).split(' ').slice(0, 5).join(' ');
+    if (needle.length < 4) return false;
+    const hit = corpus.find(m => m.text.includes(needle));
+    if (!hit) return false;
+    flag.quoteFrom = hit.sender === 'customer' ? 'customer' : 'sales';
+    return true;
+  });
+}
+
+let qcRunInProgress = null;
+/**
+ * تقييم QC تلقائي لكل الشاتات التي تغيّرت. خفيف على السيرفر:
+ * - يقيّم الشات فقط بعد ما يهدأ (آخر رسالة من QC_IDLE_MINUTES دقيقة) فلا نعيد تقييم محادثة جارية كل شوية.
+ * - حد أقصى QC_BATCH_SIZE شات في كل دورة، وطلب واحد في المرة.
+ * - شات لم يتغير منذ آخر تقييم لا يُرسل لـ Gemini.
+ */
+async function runChatQcSweep({ sinceHours = 24, idleMinutes = Number(process.env.QC_IDLE_MINUTES) || 45, limit = Number(process.env.QC_BATCH_SIZE) || 40 } = {}) {
+  if (qcRunInProgress) return qcRunInProgress;
+  qcRunInProgress = (async () => {
+    await initialize();
+    const candidates = await db.getChatsNeedingQc({ since: new Date(Date.now() - sinceHours * 3600000), limit: limit * 3 });
+    const idleCutoff = Date.now() - idleMinutes * 60000;
+    const excluded = getExcludedPhonesNormalized();
+    const ready = candidates
+      .filter(c => new Date(c.last_at).getTime() <= idleCutoff)
+      .filter(c => !excluded.has(String(c.chat_id).split('@')[0].replace(/\D/g, '')))
+      .slice(0, limit);
+    let updated = 0, skipped = 0, errors = 0;
+    for (const chat of ready) {
+      try {
+        const result = await generateOrUpdateCustomerBrief({ chatId: chat.chat_id });
+        if (result.skipped) skipped++; else updated++;
+      } catch (err) {
+        errors++;
+        console.warn(`[ChatQC] فشل تقييم الشات ${chat.chat_id}:`, err.message);
+        if (/الحصة|مفتاح Gemini/.test(err.message)) break; // لا نكمل ونحرق محاولات وقت نفاد الحصة
+      }
+    }
+    if (ready.length) console.log(`[ChatQC] دورة تقييم: ${updated} مُقيَّم، ${skipped} بدون تغيير، ${errors} أخطاء (من ${candidates.length} مرشح)`);
+    return { candidates: candidates.length, processed: ready.length, updated, skipped, errors };
+  })();
+  try { return await qcRunInProgress; } finally { qcRunInProgress = null; }
+}
+
+/** التحديث اليومي (متوافق مع الواجهة القديمة): يقيّم كل شاتات اليوم المحدد التي تغيّرت. */
 async function runDailyBriefsUpdate(dateStr) {
   await initialize();
-  const dateTarget = dateStr || getCairoDateRange().start.split(' ')[0];
-  console.log(`[CustomerBrief] بدء التحديث اليومي لملخصات العملاء لتاريخ: ${dateTarget}`);
-  const activeChats = await db.getActiveChatsForDate(dateTarget);
-  console.log(`[CustomerBrief] تم العثور على ${activeChats.length} عميل نشط اليوم`);
+  const dateTarget = dateStr || db.getLocalDateString();
+  const [start] = getCairoDateRange(dateTarget);
+  const sinceHours = Math.max(1, (Date.now() - Date.parse(start)) / 3600000);
+  const result = await runChatQcSweep({ sinceHours, idleMinutes: 0, limit: Number(process.env.QC_DAILY_LIMIT) || 500 });
+  return { date: dateTarget, total: result.candidates, updated: result.updated, skipped: result.skipped, errors: result.errors };
+}
 
-  let updatedCount = 0;
-  let errorCount = 0;
-
-  for (const chat of activeChats) {
-    try {
-      await generateOrUpdateCustomerBrief({ chatId: chat.chat_id });
-      updatedCount++;
-      // فترة راحة قصيرة لتفادي Rate Limits
-      await new Promise(r => setTimeout(r, 600));
-    } catch (err) {
-      errorCount++;
-      console.warn(`[CustomerBrief] فشل تحديث بريف العميل ${chat.chat_id}:`, err.message);
-    }
+function periodWindow(days) {
+  if (days === 'month') return { since: new Date(db.getCairoMonthStart()), until: null };
+  if (days === 'yesterday') {
+    const [start, end] = getCairoDateRange(shiftDateByDays(db.getLocalDateString(), -1));
+    return { since: new Date(start), until: new Date(end) };
   }
+  const d = Math.max(1, Math.min(3650, Number(days) || 1));
+  return { since: new Date(Date.now() - d * 86400000), until: null };
+}
 
-  console.log(`[CustomerBrief] اكتمل التحديث اليومي: تم تحديث ${updatedCount}، أخطاء: ${errorCount}`);
-  return { date: dateTarget, total: activeChats.length, updated: updatedCount, errors: errorCount };
+/** بطاقات التقرير: كل شات نشط في الفترة مع تقييمه. */
+async function getQcChats({ days = 1, allowedAccountIds = null, accountId = null } = {}) {
+  await initialize();
+  let accountIds = Array.isArray(allowedAccountIds) ? allowedAccountIds : null;
+  if (accountId) accountIds = accountIds ? accountIds.filter(id => id === accountId) : [accountId];
+  const excluded = getExcludedPhonesNormalized();
+  const chats = await db.getQcChats({ ...periodWindow(days), accountIds });
+  return chats.filter(c => !excluded.has(String(c.chatId).split('@')[0].replace(/\D/g, '')));
+}
+
+/** كام شات نشط في الفترة لسه مستني تقييم. */
+async function countPendingQc({ days = 1, allowedAccountIds = null, accountId = null } = {}) {
+  await initialize();
+  let accountIds = Array.isArray(allowedAccountIds) ? allowedAccountIds : null;
+  if (accountId) accountIds = accountIds ? accountIds.filter(id => id === accountId) : [accountId];
+  return db.countChatsPendingQc({ ...periodWindow(days), accountIds });
+}
+
+/** يقيّم فورًا الشاتات اللي اتغيرت في الفترة (بدون انتظار فترة الهدوء) — بيتنادى لما حد يفتح التقرير. */
+function refreshQcForPeriod({ days = 1 } = {}) {
+  const sinceHours = days === 'yesterday' ? 48 : days === 'month'
+    ? Math.ceil((Date.now() - Date.parse(db.getCairoMonthStart())) / 3600000) + 1
+    : Math.max(1, Math.min(3650, Number(days) || 1)) * 24;
+  runChatQcSweep({ sinceHours, idleMinutes: 5, limit: 60 }).catch(err => console.warn('[ChatQC] refresh failed:', err.message));
+}
+
+function csvCell(value) {
+  const text = value === null || value === undefined ? '' : String(value);
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+/** تصدير كل الرسايل والفويسات CSV (يفتح في Excel بالعربي). بيكتب على دفعات في الـ stream. */
+async function exportMessagesCsv(write, { days = null, allowedAccountIds = null, accountId = null } = {}) {
+  await initialize();
+  let accountIds = Array.isArray(allowedAccountIds) ? allowedAccountIds : null;
+  if (accountId) accountIds = accountIds ? accountIds.filter(id => id === accountId) : [accountId];
+  const since = days ? new Date(Date.now() - Math.max(1, Number(days)) * 86400000) : null;
+  const excluded = getExcludedPhonesNormalized();
+  // تاريخ بأرقام إنجليزية (2026-12-15 21:29) عشان Excel يفهمه ويرتب ويفلتر عليه.
+  const excelTime = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const formatCairoDateTime = date => excelTime.format(date).replace(',', '');
+  write('\ufeff' + ['السيلز', 'معرف الحساب', 'اسم الطالب', 'رقم الطالب', 'معرف الشات', 'التاريخ والوقت', 'المرسل', 'النوع', 'المحتوى', 'مدة الفويس (ث)', 'ملاحظة الفويس'].join(',') + '\r\n');
+  let afterTs = null, afterKey = '', total = 0;
+  for (;;) {
+    const rows = await db.exportMessagesCsvRows({ since, accountIds, afterTs, afterKey, limit: 5000 });
+    if (!rows.length) break;
+    const lines = [];
+    for (const r of rows) {
+      if (excluded.has(String(r.chat_id).split('@')[0].replace(/\D/g, ''))) continue;
+      lines.push([
+        r.account_name, r.account_id, r.customer_name, r.customer_phone ? db.formatPhoneNumber(r.customer_phone) : '', r.chat_id,
+        formatCairoDateTime ? formatCairoDateTime(new Date(r.timestamp)) : new Date(r.timestamp).toISOString(),
+        r.sender === 'sales' ? 'السيلز' : 'الطالب', r.kind,
+        r.kind === 'فويس' ? (r.content || '(لم يتم التفريغ بعد)') : r.content, r.duration_sec || '', r.tone || ''
+      ].map(csvCell).join(','));
+    }
+    if (lines.length) write(lines.join('\r\n') + '\r\n');
+    total += rows.length;
+    const last = rows[rows.length - 1];
+    afterTs = last.timestamp; afterKey = last.k;
+    if (rows.length < 5000) break;
+  }
+  return total;
+}
+
+/** تصدير تقييم كل شات CSV. */
+async function exportQcCsv(write, { days = 30, allowedAccountIds = null, accountId = null } = {}) {
+  const { VIOLATION_TITLES, PACKAGE_LABELS, JOURNEY_STAGES } = require('./sales-playbook');
+  const chats = await getQcChats({ days, allowedAccountIds, accountId });
+  write('\ufeff' + ['السيلز', 'الطالب', 'الرقم', 'الدرجة', 'المرحلة', 'الباقة المعروضة', 'السعر المذكور', 'السعر صحيح؟', 'المشاكل', 'أسئلة بدون إجابة', 'الخطوة التالية', 'الملخص'].join(',') + '\r\n');
+  for (const c of chats) {
+    const qc = c.qc || {};
+    const stage = (JOURNEY_STAGES || []).find(st => st.id === qc.journeyStage || st.stage === qc.journeyStage);
+    write([
+      c.accountName, c.customer, c.customerPhone, qc.evidenceStatus === 'insufficient' ? 'دليل غير كافٍ' : c.score,
+      stage ? (stage.title || stage.name) : (qc.journeyStage || ''), PACKAGE_LABELS[qc.packageDiscussed] || '', qc.priceQuoted || '',
+      qc.priceCorrect === false ? 'لا' : 'نعم',
+      (qc.violations || []).map(v => VIOLATION_TITLES[v.code] || v.code).join(' | '),
+      (qc.unansweredQuestions || []).map(q => q.question).join(' | '),
+      qc.nextStep && qc.nextStep.defined ? qc.nextStep.description : 'لم تُحدد', qc.summary || ''
+    ].map(csvCell).join(',') + '\r\n');
+  }
+  return chats.length;
+}
+
+/**
+ * تقييم الشاتات القديمة (بعد سحب السجل): بيمشي على دفعات لحد ما يخلص أو يقف لو الحصة خلصت.
+ * بيشتغل في الخلفية مرة واحدة في نفس الوقت.
+ */
+let qcBackfillState = { running: false };
+function getQcBackfillState() { return { ...qcBackfillState }; }
+function startQcBackfill({ days = 365 } = {}) {
+  if (qcBackfillState.running) return getQcBackfillState();
+  qcBackfillState = { running: true, days, startedAt: new Date().toISOString(), updated: 0, skipped: 0, errors: 0 };
+  (async () => {
+    try {
+      for (let round = 0; round < 500; round++) {
+        const r = await runChatQcSweep({ sinceHours: days * 24, idleMinutes: 0, limit: 25 });
+        qcBackfillState.updated += r.updated || 0;
+        qcBackfillState.skipped += r.skipped || 0;
+        qcBackfillState.errors += r.errors || 0;
+        if (!r.candidates || !r.updated) break;
+      }
+    } catch (err) {
+      qcBackfillState.error = err.message;
+    } finally {
+      qcBackfillState.running = false;
+      qcBackfillState.finishedAt = new Date().toISOString();
+    }
+  })();
+  return getQcBackfillState();
+}
+
+async function getUnansweredQuestions({ days = 7, allowedAccountIds = null, onlyMissingFromPlaybook = false } = {}) {
+  await initialize();
+  const since = (days === 'month' || days === 'yesterday') ? periodWindow(days).since : new Date(Date.now() - Math.max(1, Math.min(90, Number(days) || 7)) * 86400000);
+  return await db.getUnansweredQuestions({ since, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null, onlyMissingFromPlaybook });
+}
+
+async function getQcSummary({ days = 7, allowedAccountIds = null } = {}) {
+  await initialize();
+  const since = (days === 'month' || days === 'yesterday') ? periodWindow(days).since : new Date(Date.now() - Math.max(1, Math.min(90, Number(days) || 7)) * 86400000);
+  return await db.getQcSummary({ since, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null });
 }
 
 module.exports = {
@@ -1201,5 +1487,16 @@ module.exports = {
   getCustomerBrief,
   generateOrUpdateCustomerBrief,
   runDailyBriefsUpdate,
+  runChatQcSweep,
+  getQcSummary,
+  getUnansweredQuestions,
+  getQcChats,
+  countPendingQc,
+  refreshQcForPeriod,
+  exportMessagesCsv,
+  exportQcCsv,
+  startQcBackfill,
+  getQcBackfillState,
+  getModelStatus: () => gemini.getModelStatus(),
   DATA_RETENTION_DAYS
 };

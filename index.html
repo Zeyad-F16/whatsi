@@ -42,6 +42,13 @@
         <div class="add-btn-icon">+</div>
         <span class="add-btn-text">أضف حساب واتساب</span>
       </button>
+
+      <!-- سحب السجل الكامل للحساب المفتوح -->
+      <button id="history-backfill-btn" class="add-btn" title="سحب كل الرسايل والفويسات القديمة من الحساب المفتوح" onclick="requestHistoryBackfill()">
+        <div class="add-btn-icon">⟲</div>
+        <span class="add-btn-text">سحب السجل القديم</span>
+      </button>
+      <div id="history-backfill-status" class="history-backfill-status" style="font-size:12px;color:#8696a0;padding:4px 12px;line-height:1.6;"></div>
     </div>
 
     <!-- ===== MAIN CONTENT ===== -->

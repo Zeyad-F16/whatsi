@@ -160,6 +160,16 @@ function isConcludingCustomerMessage(text) {
 
   if (closingPhrases.includes(clean)) return true;
 
+  // رسالة قصيرة فيها شكر/موافقة ومفيهاش سؤال = ختام، زي "اوكي شكرا ليك" أو "تمام 👍".
+  const raw = String(text);
+  if (!/[?؟]/.test(raw)) {
+    const norm = clean.replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+      .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, ' ').replace(/\s+/g, ' ').trim();
+    if (!norm) return true;
+    if (norm.length <= 30 && /(شكر|تسلم|مشكور|يسلمو|جزاك|يخليك|thank|thx)/.test(norm)) return true;
+    if (/^(اوك|اوكي|اوكيه|ok|okay|تمام|ماشي|حاضر|طيب|تمم|تم|ممتاز|جميل|حلو|ان شاء الله|انشاء الله|انشالله|باذن الله)( (يا )?\S+)?$/.test(norm)) return true;
+  }
+
   if (clean.length <= 25 && /^(?:شكرا|تسلم|الف شكر|ألف شكر|جزاك الله|تمام شكرا|يسلمو|مشكور|thanks|thank you)\b/.test(clean)) {
     return true;
   }

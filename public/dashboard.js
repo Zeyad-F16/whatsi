@@ -495,6 +495,7 @@ const reportAccountSelect = document.getElementById('report-account');
 // ===== Initialization =====
 async function init() {
   await loadAccounts();
+  loadUnansweredQuestions();
   await refreshLiveData();
   await loadMonthlyScores();
   connectSSE();
@@ -575,7 +576,8 @@ window.setPeriodAndGenerate = function(period) {
     const active = (period === 'today' && btn.id === 'report-today-btn') ||
                    (period === 'yesterday' && btn.id === 'report-yesterday-btn') ||
                    (period === 'last48h' && btn.id === 'report-last48-btn') ||
-                   (period === 'last7days' && btn.id === 'report-last7days-btn');
+                   (period === 'last7days' && btn.id === 'report-last7days-btn') ||
+                   (period === 'thisMonth' && btn.id === 'report-month-btn');
     btn.classList.toggle('active', active);
   });
   refreshLiveData();
@@ -604,6 +606,7 @@ window.generateReport = async function(periodParam) {
     period === 'today' ? 'يقرأ محادثات اليوم منذ منتصف الليل...' :
     period === 'yesterday' ? 'يقرأ تقرير ورسائل أمس المحفوظة...' :
     period === 'last7days' ? 'يجمع ويفحص المحادثات خلال آخر 7 أيام...' :
+    period === 'thisMonth' ? 'يجمع تقييم كل شاتات الشهر...' :
     'يجمع المحادثات من آخر 48 ساعة...',
     'يحلل أسلوب ممثلي المبيعات وسرعة الرد...',
     'يكتشف الفرص الضائعة ونقاط التحسين...',
@@ -654,12 +657,16 @@ window.generateReport = async function(periodParam) {
 function displayReport(result) {
   const reportText = document.getElementById('report-text');
   if (!reportText) return;
+  // نرجّع اللوحات الثابتة لمكانها قبل ما نمسح المحتوى (عشان متتمسحش مع التقرير القديم)
+  restoreDockedPanels();
   reportText.innerHTML = '';
 
   const subtitle = result.period === 'today'
     ? `تاريخ اليوم: ${result.date}`
     : result.period === 'yesterday'
       ? `تاريخ أمس: ${result.date}`
+      : result.period === 'thisMonth'
+        ? `الشهر الحالي (من يوم 1 لحد دلوقتي)`
       : result.period === 'last7days'
         ? `آخر 7 أيام حتى الآن`
         : `آخر 48 ساعة حتى الآن`;
@@ -667,84 +674,664 @@ function displayReport(result) {
   if (subEl) subEl.textContent = subtitle;
 
   const stats = result.currentStats || {};
+  const days = result.period === 'thisMonth' ? 'month' : result.period === 'yesterday' ? 'yesterday' : result.period === 'last7days' ? 7 : result.period === 'last48h' ? 2 : 1;
+  const accountId = document.getElementById('report-account')?.value || '';
+  const audio = Array.isArray(result.audioEvidence) ? result.audioEvidence : [];
+  const abusive = audio.filter(item => item.abusive).length;
 
-  // 1. سرعة الرد المخصصة
-  const responseMetricsSection = renderResponseMetrics(stats.responseMetrics || {});
-  if (responseMetricsSection) reportText.appendChild(responseMetricsSection);
+  const tabs = [
+    { key: 'overview', label: '📊 الملخص' },
+    { key: 'notes', label: `📝 رأي المدقق${(result.textAbuse || []).length ? ` <b class="rtab-alert">🚨 ${(result.textAbuse || []).length}</b>` : ''}` },
+    { key: 'speed', label: '⏱️ سرعة الرد' },
+    { key: 'audio', label: `🎤 الفويسات${audio.length ? ` (${audio.length})` : ''}${abusive ? ` <b class="rtab-alert">🚨 ${abusive}</b>` : ''}` },
+    { key: 'questions', label: '❓ أسئلة بلا إجابة' },
+    { key: 'history', label: '📈 تطور التقييم' }
+  ];
+  const shell = document.createElement('div');
+  shell.className = 'rtabs';
+  shell.innerHTML = `<nav class="rtabs-nav">${tabs.map((t, i) => `<button class="rtab${i ? '' : ' active'}" data-tab="${t.key}">${t.label}</button>`).join('')}</nav>
+    ${tabs.map((t, i) => `<div class="rtab-panel" data-panel="${t.key}"${i ? ' hidden' : ''}></div>`).join('')}`;
+  reportText.appendChild(shell);
+  const panel = key => shell.querySelector(`[data-panel="${key}"]`);
+  shell.querySelectorAll('.rtab').forEach(btn => btn.addEventListener('click', () => {
+    shell.querySelectorAll('.rtab').forEach(x => x.classList.toggle('active', x === btn));
+    shell.querySelectorAll('.rtab-panel').forEach(p => { p.hidden = p.dataset.panel !== btn.dataset.tab; });
+  }));
 
-  // 2. كفاية العينة
-  const evidenceCoverageSection = renderEvidenceCoverage(stats.evidenceByAccount || {});
-  if (evidenceCoverageSection) reportText.appendChild(evidenceCoverageSection);
+  // الملخص: أرقام قابلة للضغط + بطاقة لكل سيلز + الشاتات
+  const qcHost = document.createElement('div');
+  qcHost.className = 'qcx';
+  qcHost.innerHTML = '<p class="qcx-loading">جاري تحميل تقييم الشاتات...</p>';
+  panel('overview').appendChild(qcHost);
+  loadQcBoard(qcHost, days, accountId);
 
-  // 3. التقرير الأساسي
-  const reportContent = document.createElement('div');
-  reportContent.className = 'report-markdown-body';
-  reportContent.innerHTML = formatMarkdown(result.report || '');
-  reportText.appendChild(reportContent);
+  // رأي المدقق (ملخص Gemini المختصر)
+  const textAbuse = Array.isArray(result.textAbuse) ? result.textAbuse : [];
+  if (textAbuse.length) panel('notes').appendChild(renderTextAbuse(textAbuse));
+  const conductHost = document.createElement('div');
+  panel('notes').appendChild(conductHost);
+  loadConductAlerts(conductHost, days, accountId, shell.querySelector('.rtab[data-tab="notes"]'));
+  // رأي المدقق نفسه: مبني من تقييم كل شات (دقيق ومختصر) بدل نص Gemini الطويل
+  const auditorHost = document.createElement('div');
+  auditorHost.className = 'aud';
+  auditorHost.innerHTML = '<p class="qcx-loading">جاري تجهيز رأي المدقق...</p>';
+  panel('notes').appendChild(auditorHost);
+  loadAuditorView(auditorHost, days, accountId, stats.responseMetrics || {});
 
-  // 4. التسجيلات الصوتية
-  if (Array.isArray(result.audioEvidence) && result.audioEvidence.length > 0) {
-    const audioSection = renderAudioEvidence(result.audioEvidence);
-    if (audioSection) reportText.appendChild(audioSection);
+  // سرعة الرد وحجم العينة
+  const metrics = renderResponseMetrics(stats.responseMetrics || {}, stats.evidenceByAccount || {});
+  if (metrics) panel('speed').appendChild(metrics);
+  else panel('speed').innerHTML = '<p class="qcx-empty">لا توجد بيانات سرعة رد في الفترة دي.</p>';
+
+  // الفويسات (المسيء الأول)
+  const audioSection = audio.length ? renderAudioEvidence(audio) : null;
+  if (audioSection) panel('audio').appendChild(audioSection);
+  else panel('audio').innerHTML = '<p class="qcx-empty">مفيش فويسات في الفترة دي.</p>';
+
+  // اللوحات الثابتة (أسئلة بلا إجابة + تطور التقييم) تتنقل جوه التبويبات بدل ما تبقى تحت التقرير
+  dockPanel('unanswered-panel', panel('questions'));
+  // قائمة الأسئلة تمشي على نفس فترة التقرير
+  const qSelect = document.getElementById('unanswered-days');
+  if (qSelect) {
+    const want = days === 'month' ? 'month' : days === 'yesterday' ? 'yesterday' : days >= 7 ? '7' : '1';
+    if (qSelect.value !== want) { qSelect.value = want; if (typeof loadUnansweredQuestions === 'function') loadUnansweredQuestions(); }
+  }
+  dockPanel('monthly-scores-panel', panel('history'));
+}
+
+// ===== رأي المدقق: ملخص قصير + كارت لكل سيلز، كله من بيانات تقييم الشاتات =====
+const CODE_TRAINING = {
+  V01: 'يفهم الطالب واحتياجه الأول قبل ما يعرض باقة', V02: 'يسأل سؤال واحد في المرة ويسمع للآخر',
+  V03: 'ميتكلمش عن المكاتب التانية خالص', V04: 'يحتوي الاعتراض بدل ما يجادل', V05: 'ميوعدش بحاجة مش مكتوبة في الـ Playbook',
+  V06: 'ميضغطش على الطالب عشان يقفل', V07: 'يقفل كل شات بخطوة جاية وميعاد محدد', V08: 'كل متابعة تبقى فيها معلومة أو قيمة جديدة',
+  V09: 'يوصل لصاحب القرار (ولي الأمر) بدري', V10: 'يتعامل بإنسانية مش بأسلوب الاستمارات', V11: 'يختصر ويوصل المعلومة على قد السؤال',
+  V12: 'يوضح الفلوس والعقد بشفافية كاملة', V13: 'ميعرضش النظام القديم (منحة جزئية/دفع سنوي)', V14: 'يرد على كل سؤال صريح أو يلتزم بميعاد رد',
+  V15: 'يلتزم بأسلوب محترم في الكلام', V16: 'يحفظ أسماء الباقات وأسعارها صح (5,000 / 10,000 / 15,000)', V17: 'يراجع شروط المنحة الممولة بالكامل'
+};
+async function loadAuditorView(host, days, accountId, responseMetrics) {
+  let chats = [];
+  try {
+    const res = await fetch(`/api/qc-chats?days=${days}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`);
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || '');
+    chats = data.chats || [];
+  } catch (err) {
+    host.innerHTML = `<p class="qcx-loading">تعذر تحميل رأي المدقق.</p>`;
+    return;
+  }
+  if (!host.isConnected) return;
+  if (!chats.length) { host.innerHTML = '<p class="qcx-empty">لسه مفيش شاتات متقيّمة في الفترة دي.</p>'; return; }
+
+  const byRep = new Map();
+  for (const c of chats) {
+    const key = c.accountId || c.accountName;
+    if (!byRep.has(key)) byRep.set(key, { name: c.accountName || key, chats: [] });
+    byRep.get(key).chats.push(c);
+  }
+  const reps = [...byRep.values()].map(r => {
+    const scored = r.chats.filter(isScorable);
+    const avg = scored.length ? Math.round(scored.reduce((a, c) => a + c.score, 0) / scored.length) : null;
+    const codes = {};
+    for (const c of r.chats) for (const v of c.qc.violations || []) (codes[v.code] = codes[v.code] || []).push({ chat: c, v });
+    const problems = Object.entries(codes).sort((a, b) => b[1].length - a[1].length).slice(0, 3);
+    // نقاط القوة من أحسن الشاتات (مش من أي شات)
+    const strengths = [];
+    for (const c of [...scored].sort((a, b) => b.score - a.score)) {
+      for (const st of c.qc.strengths || []) if (st && !strengths.some(x => x === st) && strengths.length < 2) strengths.push(st);
+    }
+    const deals = r.chats.filter(c => c.qc.deal && c.qc.deal.status === 'committed').length;
+    return { ...r, avg, scoredCount: scored.length, problems, strengths, deals };
+  }).sort((a, b) => (a.avg ?? 101) - (b.avg ?? 101));
+
+  // الخلاصة: أرقام واضحة بدل كلام عام
+  const scoredAll = chats.filter(isScorable);
+  const teamAvg = scoredAll.length ? Math.round(scoredAll.reduce((a, c) => a + c.score, 0) / scoredAll.length) : null;
+  const critical = chats.filter(isCritical).length;
+  const committed = chats.filter(c => c.qc.deal && c.qc.deal.status === 'committed').length;
+  const atRisk = chats.filter(c => c.qc.deal && ['waiting_family', 'negotiating'].includes(c.qc.deal.status) && !(c.qc.nextStep && c.qc.nextStep.defined)).length;
+  const unanswered = chats.reduce((n, c) => n + (c.qc.unansweredQuestions || []).filter(q => q.status !== 'answered').length, 0);
+  const waiting = Object.values(responseMetrics.perAccount || {}).reduce((n, a) => n + (a.pendingSalesReplyCount || 0), 0);
+  const worst = reps.find(r => r.avg !== null);
+  const lines = [
+    teamAvg === null ? null : `درجة الالتزام بالـ Playbook للفريق <b>${teamAvg}/100</b> (${scoreBand(teamAvg, false).label}) من ${scoredAll.length} شات اتقيّم.`,
+    worst && reps.filter(r => r.avg !== null).length > 1 ? `أضعف أداء: <b>${escapeHtml(worst.name)}</b> بـ ${worst.avg}/100.` : null,
+    critical ? `<span class="aud-bad">${critical} شات فيه غلطة خطيرة</span> (سعر غلط، وعد مش حقيقي، ضغط، أو إساءة).` : 'مفيش أغلاط خطيرة ✅',
+    committed ? `<span class="aud-good">${committed} ديل شبه مقفول</span> — تابع إن الدفع يتم فعلًا.` : null,
+    atRisk ? `<span class="aud-warn">${atRisk} طالب مهتم من غير خطوة جاية متفق عليها</span> — ممكن يضيعوا.` : null,
+    unanswered ? `<span class="aud-warn">${unanswered} سؤال طالب من غير إجابة صح.</span>` : null,
+    waiting ? `<span class="aud-warn">${waiting} طالب آخر رسالة منهم ومحدش رد.</span>` : null
+  ].filter(Boolean);
+
+  const repCard = r => {
+    const b = scoreBand(r.avg, r.avg === null);
+    const problemsHtml = r.problems.length ? r.problems.map(([code, list]) => {
+      const ex = list.find(x => x.v.betterReply) || list[0];
+      return `<li>
+        <div class="aud-problem"><b>${escapeHtml(QC_VIOLATION_TITLES[code] || code)}</b><span>${list.length}×</span></div>
+        <p class="aud-quote">${ex.v.quoteFrom === 'customer' ? '👤 الطالب سأل' : '👔 قال'}: «${escapeHtml(ex.v.quote)}»</p>
+        ${ex.v.betterReply ? `<p class="aud-better">✅ الأصح: «${escapeHtml(ex.v.betterReply)}»</p>` : ''}
+      </li>`;
+    }).join('') : '<li class="qcx-none">مفيش مشاكل متكررة 👏</li>';
+    const training = r.problems.map(([code]) => CODE_TRAINING[code]).filter(Boolean);
+    return `<article class="aud-rep">
+      <header>
+        <div><h4>${escapeHtml(r.name)}</h4><small>${r.chats.length} شات · ${r.scoredCount} اتقيّموا${r.deals ? ` · ${r.deals} ديل شبه مقفول` : ''}</small></div>
+        <div class="qcx-score qcx-${b.cls}"><b>${r.avg === null ? '—' : r.avg}</b><small>${b.label}</small></div>
+      </header>
+      ${r.strengths.length ? `<div class="aud-sec"><h5>👍 بيعمل كويس</h5><ul class="aud-plain">${r.strengths.map(x => `<li>${escapeHtml(x)}</li>`).join('')}</ul></div>` : ''}
+      <div class="aud-sec"><h5>🔧 محتاج يتصلح</h5><ul class="aud-problems">${problemsHtml}</ul></div>
+      ${training.length ? `<div class="aud-sec"><h5>🎯 يتدرب على</h5><ul class="aud-plain">${training.map(x => `<li>${escapeHtml(x)}</li>`).join('')}</ul></div>` : ''}
+    </article>`;
+  };
+
+  host.innerHTML = `
+    <section class="aud-summary"><h4>📌 الخلاصة</h4><ul>${lines.map(l => `<li>${l}</li>`).join('')}</ul></section>
+    ${reps.map(repCard).join('')}`;
+}
+
+// ===== سلوك محتاج انتباه: هزار زيادة، كلام شخصي، فلوس من تحت لتحت، حاجة غريبة =====
+const CONDUCT_LABELS = {
+  excessive_joking: '😬 هزار زيادة عن اللزوم',
+  personal: '💬 كلام شخصي برة الشغل',
+  side_deal: '💰 فلوس أو اتفاق من برة الشركة',
+  badmouthing: '👎 بيتكلم وحش عن الشركة',
+  suspicious: '🕵️ حاجة غريبة تستاهل مراجعة'
+};
+const SEVERITY_ORDER = { high: 0, medium: 1, low: 2 };
+const SEVERITY_LABEL = { high: 'خطير', medium: 'متوسط', low: 'بسيط' };
+async function loadConductAlerts(host, days, accountId, tabButton) {
+  try {
+    const res = await fetch(`/api/qc-chats?days=${days}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`);
+    const data = await res.json();
+    if (!data.success || !host.isConnected) return;
+    const items = [];
+    for (const c of data.chats || []) {
+      for (const f of (c.qc && c.qc.conduct && c.qc.conduct.flags) || []) items.push({ chat: c, flag: f });
+    }
+    if (!items.length) return;
+    items.sort((a, b) => SEVERITY_ORDER[a.flag.severity] - SEVERITY_ORDER[b.flag.severity]);
+    const serious = items.filter(i => i.flag.severity !== 'low').length;
+    if (tabButton && serious) tabButton.insertAdjacentHTML('beforeend', ` <b class="rtab-alert rtab-alert--warn">⚠️ ${serious}</b>`);
+    host.innerHTML = `<section class="conduct-box" dir="rtl">
+      <h4>⚠️ سلوك محتاج انتباهك (${items.length}) <small>— هزار زيادة، كلام شخصي، فلوس من برة الشركة، أو أي حاجة غريبة</small></h4>
+      <ul>${items.map(({ chat, flag }) => `<li class="conduct-${flag.severity}">
+        <div class="abuse-meta">
+          <span class="conduct-type">${CONDUCT_LABELS[flag.type] || flag.type}</span>
+          <span class="conduct-sev">${SEVERITY_LABEL[flag.severity]}</span>
+          <span class="abuse-who">${escapeHtml(chat.accountName || '')} مع ${studentLabel(chat)}</span>
+          ${flag.time ? `<span>${escapeHtml(flag.time)}</span>` : ''}
+        </div>
+        <p class="conduct-quote" dir="auto">${flag.quoteFrom === 'customer' ? '👤 الطالب' : '👔 السيلز'}: «${escapeHtml(flag.quote)}»</p>
+        ${flag.explanation ? `<p class="conduct-why">${escapeHtml(flag.explanation)}</p>` : ''}
+      </li>`).join('')}</ul>
+    </section>`;
+  } catch (err) {
+    console.warn('conduct alerts failed', err);
   }
 }
 
-function renderResponseMetrics(metrics) {
-  const accountsList = Object.values(metrics.perAccount || {});
-  if (!accountsList.length) return null;
-  if (metrics.total && accountsList.length > 1) accountsList.unshift(metrics.total);
-
-  const section = document.createElement('section');
-  section.className = 'report-response-metrics';
-  section.dir = 'rtl';
-
-  section.innerHTML = `
-    <h3 style="margin-top:0;">إحصائيات سرعة ومتابعة الرد (محسوبة بدقة بناءً على مواعيد عمل كل موظف)</h3>
-    <p class="response-metrics-note">تُحسب مدة الرد وأوقات الانتظار حصرياً خلال ساعات العمل وأيام الدوام المحددة لكل موظف. لا يُحسب وقت الليل أو أيام الإجازة كتأخير.</p>
-    <table class="response-metrics-table">
-      <thead>
-        <tr>
-          <th>الحساب</th>
-          <th>أول رد: متوسط · وسيط · عدد</th>
-          <th>الردود المتكررة: متوسط · وسيط · عدد</th>
-          <th>محادثات تنتظر رد السيلز</th>
-          <th>أقدم انتظار</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${accountsList.map(acc => `
-          <tr>
-            <td><b>${escapeHtml(acc.accountName || 'غير معروف')}</b></td>
-            <td>${formatDuration(acc.firstReply?.averageSeconds)} · ${formatDuration(acc.firstReply?.medianSeconds)} · ${acc.firstReply?.count || 0} رد</td>
-            <td>${formatDuration(acc.repeatedReplies?.averageSeconds)} · ${formatDuration(acc.repeatedReplies?.medianSeconds)} · ${acc.repeatedReplies?.count || 0} رد</td>
-            <td>${acc.pendingSalesReplyCount || 0}</td>
-            <td>${formatDuration(acc.oldestPendingSeconds, acc.oldestPendingIsLowerBound)}</td>
-          </tr>
-        `).join('')}
-      </tbody>
-    </table>
-  `;
-  return section;
+function renderTextAbuse(items) {
+  const box = document.createElement('section');
+  box.className = 'abuse-box';
+  box.dir = 'rtl';
+  const sales = items.filter(i => i.sender === 'sales').length;
+  box.innerHTML = `<h4>🚨 كلام مسيء مكتوب في الشات (${items.length})${sales ? ` — منهم ${sales} من السيلز` : ''}</h4>
+    <ul>${items.map(i => `<li class="${i.sender === 'sales' ? 'from-sales' : ''}">
+      <div class="abuse-meta">
+        <span class="abuse-who">${i.sender === 'sales' ? `👔 السيلز: ${escapeHtml(i.accountName)}` : `👤 الطالب: ${escapeHtml(i.customerName || i.customerPhone || '')}`}</span>
+        <span>${i.sender === 'sales' ? `مع ${escapeHtml(i.customerName || i.customerPhone || 'طالب')}` : `في شات ${escapeHtml(i.accountName)}`}</span>
+        <span>${escapeHtml(i.time || '')}</span>
+        <span class="abuse-tag">${escapeHtml(i.label)}</span>
+      </div>
+      <p class="abuse-text" dir="auto">«${escapeHtml(i.text)}»</p>
+    </li>`).join('')}</ul>`;
+  return box;
 }
 
-function renderEvidenceCoverage(evidenceByAccount) {
-  const accountsList = Object.values(evidenceByAccount || {});
-  if (!accountsList.length) return null;
+function dockPanel(id, target) {
+  const el = document.getElementById(id);
+  if (!el || !target) return;
+  if (!el.dataset.homeId) {
+    const marker = document.createElement('div');
+    marker.id = `${id}-home`;
+    marker.hidden = true;
+    el.parentNode.insertBefore(marker, el);
+    el.dataset.homeId = marker.id;
+  }
+  el.style.marginTop = '0';
+  target.appendChild(el);
+}
 
+function restoreDockedPanels() {
+  for (const id of ['unanswered-panel', 'monthly-scores-panel']) {
+    const el = document.getElementById(id);
+    const home = el && el.dataset.homeId ? document.getElementById(el.dataset.homeId) : null;
+    if (el && home) home.parentNode.insertBefore(el, home);
+  }
+}
+
+const JOURNEY_STAGE_NAMES = ['لم يبدأ', 'فهم نوع الطالب', 'بناء العلاقة', 'اكتشاف الاحتياج', 'توجيه رؤيته عن تركيا', 'تعريف الشركة والثقة', 'التواصل مع ولي الأمر', 'التوجيه والبيع', 'رسم الرحلة والطمأنة', 'الإغلاق والمتابعة'];
+const PACKAGE_NAMES = { launch: 'الانطلاق (5,000)', excellence: 'التميز (10,000)', integrated: 'المتكاملة (15,000)' };
+
+function humanizeCodes(text) {
+  return String(text || '').replace(/\(?\b(V\d{2})\b\)?\s*[:：-]?\s*/g, (m, code) => QC_VIOLATION_TITLES[code] ? `«${QC_VIOLATION_TITLES[code]}» ` : m);
+}
+
+function scoreBand(score, insufficient) {
+  if (insufficient || score === null || score === undefined) return { cls: 'na', label: 'دليل غير كافٍ' };
+  if (score >= 80) return { cls: 'good', label: 'ممتاز' };
+  if (score >= 65) return { cls: 'ok', label: 'جيد' };
+  if (score >= 45) return { cls: 'warn', label: 'محتاج تحسين' };
+  return { cls: 'bad', label: 'ضعيف' };
+}
+
+let qcBoardPollTimer = null;
+async function loadQcBoard(host, days, accountId = '') {
+  if (qcBoardPollTimer) { clearTimeout(qcBoardPollTimer); qcBoardPollTimer = null; }
+  let data;
+  try {
+    const res = await fetch(`/api/qc-chats?days=${days}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`);
+    data = await res.json();
+    if (!data.success) throw new Error(data.error || 'تعذر التحميل');
+  } catch (err) {
+    host.innerHTML = `<p class="qcx-loading">تعذر تحميل تقييم الشاتات: ${escapeHtml(err.message)}</p>`;
+    return;
+  }
+  if (!host.isConnected) return;
+  const chats = data.chats || [];
+  host.innerHTML = renderQcBoard(chats, data.pending || 0, days);
+  bindQcBoard(host, chats);
+  // في شاتات لسه بتتقيّم في الخلفية → نحدّث اللوحة لوحدها
+  if (data.pending > 0) {
+    qcBoardPollTimer = setTimeout(() => { if (host.isConnected) loadQcBoard(host, days, accountId); }, 25000);
+  }
+}
+
+// الشات "قابل للتقييم" لو فيه كلام كفاية وعلى الأقل محور واحد اتقيّم.
+function isScorable(c) {
+  const qc = c.qc || {};
+  if (qc.evidenceStatus === 'insufficient' || c.score === null || c.score === undefined) return false;
+  return (qc.axes || []).some(axis => axis.score !== null && axis.score !== undefined);
+}
+const CRITICAL_CODES = ['V05', 'V06', 'V12', 'V13', 'V15', 'V16', 'V17'];
+const isCritical = c => (c.qc.violations || []).some(v => CRITICAL_CODES.includes(v.code)) || c.qc.priceCorrect === false;
+const hasUnanswered = c => (c.qc.unansweredQuestions || []).some(q => q.status !== 'answered');
+const noNextStep = c => isScorable(c) && !(c.qc.nextStep && c.qc.nextStep.defined);
+
+function groupByAccount(chats) {
+  const map = new Map();
+  for (const c of chats) {
+    const key = c.accountId || c.accountName;
+    if (!map.has(key)) map.set(key, { accountId: c.accountId, name: c.accountName || c.accountId, chats: [] });
+    map.get(key).chats.push(c);
+  }
+  return [...map.values()].map(acc => {
+    const scored = acc.chats.filter(isScorable);
+    const problems = {};
+    let wrongPrices = 0, unanswered = 0, noNext = 0;
+    const packages = {};
+    for (const c of acc.chats) {
+      for (const v of c.qc.violations || []) problems[v.code] = (problems[v.code] || 0) + 1;
+      if (c.qc.priceCorrect === false) wrongPrices++;
+      unanswered += (c.qc.unansweredQuestions || []).filter(q => q.status !== 'answered').length;
+      if (noNextStep(c)) noNext++;
+      if (PACKAGE_NAMES[c.qc.packageDiscussed]) packages[c.qc.packageDiscussed] = (packages[c.qc.packageDiscussed] || 0) + 1;
+    }
+    const avg = scored.length ? Math.round(scored.reduce((a, c) => a + c.score, 0) / scored.length) : null;
+    return { ...acc, avg, scoredCount: scored.length, problems, wrongPrices, unanswered, noNext, packages };
+  }).sort((a, b) => (a.avg ?? 101) - (b.avg ?? 101));
+}
+
+const KPI_FILTERS = {
+  all: { title: 'كل الشاتات اللي اتقيّمت', test: () => true },
+  scored: { title: 'الشاتات اللي دخلت في حساب المتوسط — الأقل درجة الأول', test: isScorable },
+  critical: { title: 'الشاتات اللي فيها غلطة خطيرة', test: isCritical },
+  unanswered: { title: 'الشاتات اللي فيها سؤال طالب من غير إجابة', test: hasUnanswered },
+  nonext: { title: 'الشاتات اللي خلصت من غير خطوة جاية', test: noNextStep }
+};
+
+// ===== تتبع الصفقات: حالة كل طالب من قراءة الشات كله (مكتوب + فويسات) =====
+const PACKAGE_PRICES = { launch: 5000, excellence: 10000, integrated: 15000 };
+const PACKAGE_SHORT = { launch: 'الانطلاق', excellence: 'التميز', integrated: 'المتكاملة' };
+const STAGE_NAMES = {
+  1: 'فهم نوع الطالب', 2: 'بناء العلاقة', 3: 'اكتشاف الاحتياج', 4: 'توجيه رؤيته عن تركيا', 5: 'تعريف الشركة وبناء الثقة',
+  6: 'التواصل مع ولي الأمر', 7: 'التوجيه والبيع', 8: 'رسم الرحلة والطمأنة', 9: 'الإغلاق والمتابعة'
+};
+const DEAL_GROUPS = [
+  { key: 'committed', icon: '✅', title: 'ديل شبه مقفول', hint: 'الطالب قال صراحة هيدفع أو هييجي المكتب يدفع', cls: 'good' },
+  { key: 'waiting_family', icon: '👨‍👩‍👦', title: 'معلّق — مستني رأي الأهل', hint: 'مهتم بس بيشاور أهله ولسه مردوش', cls: 'mid' },
+  { key: 'negotiating', icon: '💬', title: 'بيتفاوض / بيقارن', hint: 'بيسأل عن السعر والتفاصيل ولسه ماقررش', cls: 'info' },
+  { key: 'no_money', icon: '💸', title: 'مفيش فلوس دلوقتي', hint: 'قال صراحة مش قادر يدفع أو مش جاهز ماليًا', cls: 'warn' },
+  { key: 'backed_out', icon: '↩️', title: 'رجع في كلامه / ألغى', hint: 'كان وافق وبعدين تراجع', cls: 'bad' },
+  { key: 'cold', icon: '🧊', title: 'بارد / مبطل يرد', hint: 'مش مهتم أو مبطل يرد من فترة', cls: 'dim' }
+];
+function studentLabel(c) {
+  const realName = c.customer && !/^\+?\d[\d\s]{6,}$/.test(String(c.customer).trim()) ? c.customer : '';
+  return realName
+    ? `<b>${escapeHtml(realName)}</b>${c.customerPhone ? ` <small dir="ltr">${escapeHtml(c.customerPhone)}</small>` : ''}`
+    : `<b dir="ltr">${escapeHtml(c.customerPhone || c.customer || 'طالب')}</b>`;
+}
+function renderDealRow(c) {
+  const qc = c.qc || {}, d = qc.deal || {};
+  const pkg = PACKAGE_SHORT[qc.packageDiscussed];
+  const stage = STAGE_NAMES[qc.journeyStage];
+  return `<article class="deal-row">
+    <div class="deal-row-head">
+      <span class="deal-student">${studentLabel(c)}</span>
+      ${pkg ? `<span class="deal-badge deal-badge--${qc.packageDiscussed}">باقة ${pkg}${qc.priceCorrect === false ? ' · <b class="deal-wrong">سعر غلط ⚠️</b>' : ''}</span>` : '<span class="deal-badge">لسه مفيش باقة</span>'}
+      <span class="deal-prob">${Number.isFinite(d.probability) ? `${d.probability}%` : ''}</span>
+      <span class="deal-meta">${escapeHtml(c.accountName || '')}${stage ? ` · وصل لـ: ${escapeHtml(stage)}` : ''}</span>
+    </div>
+    ${d.evidence ? `<p class="deal-evidence">${d.evidenceSource === 'voice' ? '🎤 قال في فويس' : '💬 كتب'}${d.evidenceTime ? ` (${escapeHtml(d.evidenceTime)})` : ''}: «${escapeHtml(d.evidence)}»</p>` : ''}
+    ${d.reason ? `<p class="deal-reason">${escapeHtml(d.reason)}</p>` : ''}
+    ${d.history ? `<p class="deal-history">📜 الموقف اتغير: ${escapeHtml(d.history)}</p>` : ''}
+    <div class="deal-foot">
+      ${d.blocker ? `<span class="deal-blocker">🚧 المانع: ${escapeHtml(d.blocker)}</span>` : ''}
+      <span>${qc.nextStep && qc.nextStep.defined ? `⏭️ الخطوة الجاية: ${escapeHtml(qc.nextStep.description || '')}` : '<span class="deal-wrong">⚠️ مفيش خطوة جاية متفق عليها</span>'}</span>
+    </div>
+  </article>`;
+}
+function renderDealsPanel(chats) {
+  const withDeal = chats.filter(c => c.qc && c.qc.deal);
+  const waiting = chats.length - withDeal.length;
+  const groups = DEAL_GROUPS.map(g => ({ ...g, items: withDeal.filter(c => c.qc.deal.status === g.key)
+    .sort((a, b) => (b.qc.deal.probability || 0) - (a.qc.deal.probability || 0)) }));
+  const committedValue = groups[0].items.reduce((sum, c) => sum + (PACKAGE_PRICES[c.qc.packageDiscussed] || 0), 0);
+  const pendingNote = waiting ? `<p class="deal-note">⏳ ${waiting} شات لسه بيتقري عشان نحدد حالة الصفقة — اللوحة هتكمل لوحدها.</p>` : '';
+  if (!groups.some(g => g.items.length)) {
+    return `<section class="deals"><h4>🤝 تتبع الصفقات</h4>${pendingNote}<p class="qcx-empty">لسه مفيش طلاب وصلوا لكلام عن الدفع أو القرار.</p></section>`;
+  }
+  const pkgCount = key => groups[0].items.filter(c => c.qc.packageDiscussed === key).length;
+  return `<section class="deals">
+    <h4>🤝 تتبع الصفقات <small>— الحكم من قراءة الشات كله بالفويسات، على آخر موقف للطالب</small></h4>
+    ${pendingNote}
+    <div class="deal-status-cards">
+      ${groups.map(g => `<button class="deal-status deal-status--${g.cls}" data-deal="${g.key}" ${g.items.length ? '' : 'disabled'}>
+        <span>${g.icon} ${g.title}</span><b>${g.items.length}</b><small>${g.hint}</small></button>`).join('')}
+    </div>
+    ${groups[0].items.length ? `<p class="deal-value-line">💰 قيمة الديلز شبه المقفولة: <b>${committedValue.toLocaleString('en-US')} جنيه</b>
+      — الانطلاق ${pkgCount('launch')} · التميز ${pkgCount('excellence')} · المتكاملة ${pkgCount('integrated')}</p>` : ''}
+    ${groups.filter(g => g.items.length).map((g, i) => `<details class="deal-group deal-group--${g.cls}" data-group="${g.key}" ${i === 0 ? 'open' : ''}>
+      <summary>${g.icon} ${g.title} <b>(${g.items.length})</b></summary>
+      ${g.items.map(renderDealRow).join('')}
+    </details>`).join('')}
+  </section>`;
+}
+
+function renderQcBoard(chats, pending, days) {
+  const periodLabel = days === 'month' ? 'الشهر ده' : days === 'yesterday' ? 'امبارح' : days === 1 ? 'النهارده' : days === 2 ? 'آخر 48 ساعة' : `آخر ${days} أيام`;
+  const pendingNote = pending > 0
+    ? `<div class="qcx-pending">⏳ في ${pending} شات لسه بيتقيّموا دلوقتي — الصفحة هتتحدث لوحدها.</div>` : '';
+  if (!chats.length) {
+    return `${pendingNote}<div class="qcx-empty">لسه مفيش شاتات متقيّمة ${periodLabel}. التقييم بيحصل تلقائيًا بعد ما الشات يهدى.</div>`;
+  }
+  const accounts = groupByAccount(chats);
+  const scored = chats.filter(isScorable);
+  const teamAvg = scored.length ? Math.round(scored.reduce((a, c) => a + c.score, 0) / scored.length) : null;
+  const band = scoreBand(teamAvg, teamAvg === null);
+  const count = test => chats.filter(test).length;
+  const critical = count(isCritical), unanswered = count(hasUnanswered), noNext = count(noNextStep);
+
+  const kpi = (filter, num, label, hint, cls = '') => `<button class="qcx-kpi ${cls}" data-filter="${filter}" title="${escapeAttr(hint)}">
+      <span class="qcx-kpi-num">${num}</span><span class="qcx-kpi-label">${label}</span><small>${hint}</small></button>`;
+  const kpis = `<div class="qcx-kpis">
+    ${kpi('all', chats.length, `شات اتقيّم ${periodLabel}`, 'اضغط لعرض كل الشاتات')}
+    ${kpi('scored', teamAvg === null ? '—' : `${teamAvg}<em>/100</em>`, `درجة الالتزام بالـ Playbook · ${band.label}`,
+      teamAvg === null ? 'مفيش شاتات فيها كلام كفاية للحكم لسه' : `متوسط درجات ${scored.length} شات فيهم كلام كفاية للحكم`, `qcx-${band.cls}`)}
+    ${kpi('critical', critical, 'شات فيه غلطة خطيرة', 'سعر غلط، وعد مش حقيقي، ضغط، إساءة...', critical ? 'qcx-bad' : '')}
+    ${kpi('unanswered', unanswered, 'شات فيه سؤال من غير رد', 'الطالب سأل والسيلز مجاوبش صح', unanswered ? 'qcx-warn' : '')}
+    ${kpi('nonext', noNext, 'شات خلص من غير خطوة جاية', 'السيلز محددش هيكلم الطالب تاني إمتى', noNext ? 'qcx-warn' : '')}
+  </div>`;
+
+  const cards = accounts.map(acc => {
+    const b = scoreBand(acc.avg, acc.avg === null);
+    const top = Object.entries(acc.problems).sort((x, y) => y[1] - x[1]).slice(0, 3);
+    const problemsHtml = top.length
+      ? top.map(([code, n]) => `<li><span>${escapeHtml(QC_VIOLATION_TITLES[code] || code)}</span><b>${n}×</b></li>`).join('')
+      : '<li class="qcx-none">مفيش مشاكل متكررة 👏</li>';
+    const pk = Object.entries(acc.packages).map(([k, n]) => `${PACKAGE_NAMES[k].split(' ')[0]} ${n}`).join(' · ') || 'لم تُعرض باقات';
+    return `<article class="qcx-card">
+      <header>
+        <div><h4>${escapeHtml(acc.name)}</h4><small>${acc.chats.length} شات · ${acc.scoredCount} منهم كفاية للحكم</small></div>
+        <div class="qcx-score qcx-${b.cls}"><b>${acc.avg === null ? '—' : acc.avg}</b><small>${b.label}</small></div>
+      </header>
+      <div class="qcx-card-label">أكتر المشاكل:</div>
+      <ul class="qcx-problems">${problemsHtml}</ul>
+      <div class="qcx-chips">
+        <span class="${acc.wrongPrices ? 'bad' : ''}">💰 أسعار غلط: ${acc.wrongPrices}</span>
+        <span class="${acc.unanswered ? 'warn' : ''}">❓ أسئلة من غير رد: ${acc.unanswered}</span>
+        <span class="${acc.noNext ? 'warn' : ''}">⏭️ من غير خطوة جاية: ${acc.noNext}</span>
+        <span>📦 ${escapeHtml(pk)}</span>
+      </div>
+      <button class="qcx-open" data-account="${escapeAttr(acc.accountId || acc.name)}">عرض شاتاته (${acc.chats.length})</button>
+    </article>`;
+  }).join('');
+
+  return `${pendingNote}${kpis}${renderDealsPanel(chats)}<div class="qcx-cards">${cards}</div><div class="qcx-chatlist" hidden></div>`;
+}
+
+function renderChatCard(c) {
+  const qc = c.qc || {};
+  const insufficient = !isScorable(c);
+  const b = scoreBand(c.score, insufficient);
+  const problems = (qc.violations || []).map(v => `<div class="qcx-problem">
+      <div class="qcx-problem-title">⚠️ ${escapeHtml(QC_VIOLATION_TITLES[v.code] || v.code)}${v.time ? ` <small>${escapeHtml(v.time)}</small>` : ''}</div>
+      ${v.quote ? `<div class="qcx-said"><span>${v.quoteFrom === 'customer' ? 'الطالب سأل:' : 'السيلز قال:'}</span> «${escapeHtml(v.quote)}»</div>` : ''}
+      ${v.explanation ? `<div class="qcx-why">${escapeHtml(humanizeCodes(v.explanation))}</div>` : ''}
+      ${v.betterReply ? `<div class="qcx-better"><span>كان المفروض يقول:</span> «${escapeHtml(v.betterReply)}»</div>` : ''}
+    </div>`).join('');
+  const questions = (qc.unansweredQuestions || []).map(q => `<li>«${escapeHtml(q.question)}» — ${escapeHtml(UNANSWERED_STATUS[q.status] || q.status)}${q.inPlaybook ? '' : ' <em>(الإجابة مش في الـ Playbook)</em>'}</li>`).join('');
+  const next = qc.nextStep && qc.nextStep.defined
+    ? `✅ الخطوة الجاية: ${escapeHtml(qc.nextStep.description || '')}${qc.nextStep.due ? ` (${escapeHtml(qc.nextStep.due)})` : ''}`
+    : (insufficient ? '' : '❌ الشات خلص من غير خطوة جاية واضحة');
+  const pkg = PACKAGE_NAMES[qc.packageDiscussed]
+    ? `📦 ${PACKAGE_NAMES[qc.packageDiscussed]}${qc.priceQuoted ? ` — السيلز قال: «${escapeHtml(qc.priceQuoted)}»` : ''}${qc.priceCorrect === false ? ' <b class="qcx-badtext">السعر/الباقة غلط</b>' : ''}` : '';
+  return `<details class="qcx-chat qcx-border-${b.cls}">
+    <summary>
+      <span class="qcx-chat-score qcx-${b.cls}">${insufficient || c.score === null ? '—' : c.score}</span>
+      <span class="qcx-chat-name">${escapeHtml(c.customer)}${c.customerPhone && c.customerPhone !== c.customer ? ` <small>${escapeHtml(c.customerPhone)}</small>` : ''}</span>
+      <span class="qcx-chat-meta">${(qc.violations || []).length ? `${qc.violations.length} مشكلة` : 'مفيش مشاكل'} · وصل لـ: ${escapeHtml(JOURNEY_STAGE_NAMES[qc.journeyStage] || '—')}</span>
+    </summary>
+    <div class="qcx-chat-body">
+      ${qc.summary ? `<p class="qcx-summary">${escapeHtml(humanizeCodes(qc.summary))}</p>` : ''}
+      ${pkg ? `<p>${pkg}</p>` : ''}
+      ${problems || (insufficient ? '<p class="qcx-none">الشات قصير ومش كفاية للحكم.</p>' : '<p class="qcx-none">مفيش مخالفات للـ Playbook في الشات ده 👏</p>')}
+      ${questions ? `<div class="qcx-card-label">أسئلة الطالب اللي ما اتجاوبتش:</div><ul class="qcx-questions">${questions}</ul>` : ''}
+      ${next ? `<p class="qcx-next">${next}</p>` : ''}
+      ${(qc.strengths || []).length ? `<p class="qcx-strengths">👍 ${qc.strengths.map(escapeHtml).join(' · ')}</p>` : ''}
+    </div>
+  </details>`;
+}
+
+function bindQcBoard(host, chats) {
+  host.querySelectorAll('.deal-status[data-deal]').forEach(btn => btn.addEventListener('click', () => {
+    const group = host.querySelector(`.deal-group[data-group="${btn.dataset.deal}"]`);
+    if (!group) return;
+    host.querySelectorAll('.deal-group').forEach(g => { g.open = g === group; });
+    group.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }));
+  const list = host.querySelector('.qcx-chatlist');
+  const buttons = () => host.querySelectorAll('.qcx-open, .qcx-kpi');
+  const show = (key, title, own, btn) => {
+    const wasOpen = !list.hidden && list.dataset.key === key;
+    buttons().forEach(b => b.classList.remove('active'));
+    if (wasOpen) { list.hidden = true; list.dataset.key = ''; return; }
+    btn.classList.add('active');
+    list.dataset.key = key;
+    list.hidden = false;
+    const sorted = [...own].sort((a, b) => (isScorable(a) ? a.score : 101) - (isScorable(b) ? b.score : 101));
+    list.innerHTML = `<div class="qcx-list-head"><h4 class="qcx-list-title">${escapeHtml(title)} (${own.length})</h4><button class="qcx-close">إغلاق ✕</button></div>
+      ${own.length ? sorted.map(renderChatCard).join('') : '<p class="qcx-empty">مفيش شاتات هنا 👏</p>'}`;
+    list.querySelector('.qcx-close').addEventListener('click', () => { list.hidden = true; list.dataset.key = ''; buttons().forEach(b => b.classList.remove('active')); });
+    list.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  host.querySelectorAll('.qcx-kpi').forEach(btn => btn.addEventListener('click', () => {
+    const f = KPI_FILTERS[btn.dataset.filter];
+    show(`kpi:${btn.dataset.filter}`, f.title, chats.filter(f.test), btn);
+  }));
+  host.querySelectorAll('.qcx-open').forEach(btn => btn.addEventListener('click', () => {
+    const key = btn.dataset.account;
+    const own = chats.filter(c => (c.accountId || c.accountName) === key);
+    show(`acc:${key}`, `شاتات ${own[0]?.accountName || key}`, own, btn);
+  }));
+}
+
+function currentUserIsBoard() {
+  return Boolean(currentUser && currentUser.isBoardMember);
+}
+
+async function downloadExport(btn, kind, accountId) {
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'جاري التجهيز...';
+  try {
+    const res = await fetch(`/api/export/${kind}${accountId ? `?accountId=${encodeURIComponent(accountId)}` : ''}`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `whatsi-${kind}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  } catch (err) {
+    alert('تعذر التصدير: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+}
+
+async function startQcBackfill(btn) {
+  if (!confirm('هيتم تقييم كل الشاتات القديمة اللي اتسحبت (آخر سنة) في الخلفية. ده بيستهلك من رصيد Gemini (تقريبًا نص سنت لكل شات). تكمل؟')) return;
+  const res = await fetch('/api/qc-backfill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 365 }) });
+  const data = await res.json();
+  if (!data.success) { alert(data.error || 'تعذر البدء'); return; }
+  btn.disabled = true;
+  const tick = async () => {
+    const st = (await (await fetch('/api/qc-backfill')).json()).state || {};
+    btn.textContent = st.running ? `جاري التقييم... اتقيّم ${st.updated || 0} شات` : `خلص: اتقيّم ${st.updated || 0} شات${st.error ? ' (وقف: ' + st.error + ')' : ''}`;
+    if (st.running) setTimeout(tick, 5000); else btn.disabled = false;
+  };
+  tick();
+}
+
+const QC_VIOLATION_TITLES = {
+  V01: 'بيع قبل الفهم', V02: 'استجواب أو مقاطعة', V03: 'مهاجمة مكاتب أخرى أو السخرية', V04: 'جدال لإثبات خطأ العميل',
+  V05: 'وعود غير دقيقة أو مبالغة', V06: 'ضغط للإغلاق', V07: 'إنهاء بدون خطوة تالية', V08: 'متابعة بلا قيمة',
+  V09: 'تجاهل صاحب القرار', V10: 'التعامل مع العميل كـ CRM', V11: 'إغراق بالتفاصيل', V12: 'عدم شفافية في الفلوس أو العقد',
+  V13: 'عرض نظام ملغي (منحة جزئية/دفع سنوي)', V14: 'تجاهل سؤال صريح', V15: 'أسلوب غير مهني',
+  V16: 'خطأ في الباقة أو السعر', V17: 'معلومة خاطئة عن المنحة'
+};
+
+const UNANSWERED_STATUS = { no_reply: 'محدش رد', unable: 'السيلز مكنش عارف', wrong: 'إجابة غلط', vague: 'رد عام مش إجابة', answered: 'اتجاوب (مش في الـ Playbook)' };
+
+window.loadUnansweredQuestions = async function loadUnansweredQuestions() {
+  const body = document.getElementById('unanswered-body');
+  if (!body) return;
+  const days = document.getElementById('unanswered-days')?.value || '7';
+  const missing = document.getElementById('unanswered-missing')?.checked ? '1' : '0';
+  try {
+    const res = await fetch(`/api/unanswered-questions?days=${encodeURIComponent(days)}&missing=${missing}`);
+    const data = await res.json();
+    const list = data.success ? (data.questions || []) : [];
+    const countEl = document.getElementById('unanswered-count');
+    if (countEl) {
+      const notInPlaybook = list.filter(q => !q.inPlaybook).length;
+      countEl.textContent = list.length ? `${list.length} سؤال — منهم ${notInPlaybook} إجابته مش موجودة في الـ Playbook` : '';
+    }
+    if (!list.length) {
+      body.innerHTML = '<tr><td colspan="7" class="scores-empty">لا توجد أسئلة بدون إجابة في الفترة دي.</td></tr>';
+      return;
+    }
+    body.innerHTML = list.map(q => `<tr>
+      <td>${escapeHtml(q.accountName)}</td>
+      <td>${escapeHtml(q.customer)}${q.customerPhone && q.customerPhone !== q.customer ? `<br><small dir="ltr">${escapeHtml(q.customerPhone)}</small>` : ''}${q.askedBy === 'parent' ? '<br><small>(ولي أمر)</small>' : ''}</td>
+      <td>${escapeHtml(q.askedTime)}</td>
+      <td class="score-improvement"><strong>${escapeHtml(q.question)}</strong>${q.playbookAnswer ? `<br><small>إجابة الـ Playbook: ${escapeHtml(q.playbookAnswer)}</small>` : ''}</td>
+      <td>${escapeHtml(UNANSWERED_STATUS[q.status] || q.status)}</td>
+      <td class="score-improvement">${escapeHtml(q.salesReply || '—')}</td>
+      <td>${q.inPlaybook ? 'موجودة' : '<strong style="color:#f15c6d">مش موجودة</strong>'}</td>
+    </tr>`).join('');
+  } catch (err) {
+    body.innerHTML = `<tr><td colspan="7" class="scores-empty">تعذر تحميل الأسئلة: ${escapeHtml(err.message)}</td></tr>`;
+  }
+};
+
+// تبويب سرعة الرد: كارت لكل سيلز فيه رقم واحد كبير واضح، توزيع الردود، والطلاب اللي مستنيين رد دلوقتي.
+const SPEED_TARGET_SECONDS = 5 * 60;
+function speedBand(seconds) {
+  if (seconds === null || seconds === undefined) return { cls: 'none', label: 'مفيش ردود كفاية' };
+  if (seconds <= 5 * 60) return { cls: 'good', label: 'سريع ✅' };
+  if (seconds <= 30 * 60) return { cls: 'mid', label: 'مقبول' };
+  return { cls: 'bad', label: 'بطيء ⚠️' };
+}
+function shortDuration(seconds, lowerBound = false) {
+  if (seconds === null || seconds === undefined) return '—';
+  const s = Math.round(Number(seconds));
+  const pre = lowerBound ? '+' : '';
+  if (s < 60) return `${pre}${s} ثانية`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${pre}${m} دقيقة`;
+  const h = Math.floor(m / 60), rm = m % 60;
+  if (h < 24) return `${pre}${h} ساعة${rm ? ` و${rm} د` : ''}`;
+  return `${pre}${Math.floor(h / 24)} يوم`;
+}
+
+function renderResponseMetrics(metrics, evidenceByAccount = {}) {
+  const accountsList = Object.values(metrics.perAccount || {});
+  if (!accountsList.length) return null;
   const section = document.createElement('section');
-  section.className = 'report-evidence-coverage';
+  section.className = 'spd';
   section.dir = 'rtl';
+
+  const card = acc => {
+    const all = [acc.firstReply, acc.repeatedReplies].filter(Boolean);
+    const count = all.reduce((n, x) => n + (x.count || 0), 0);
+    const buckets = [0, 1, 2, 3].map(i => all.reduce((n, x) => n + ((x.buckets || [])[i] || 0), 0));
+    const typical = acc.firstReply?.medianSeconds ?? acc.repeatedReplies?.medianSeconds ?? null;
+    const band = speedBand(typical);
+    const fastPct = count ? Math.round((buckets[0] / count) * 100) : null;
+    const labels = ['أقل من 5 دقايق', '5 – 30 دقيقة', '30 – 60 دقيقة', 'أكتر من ساعة'];
+    const colors = ['good', 'mid', 'warn', 'bad'];
+    const bar = count ? `<div class="spd-bar">${buckets.map((n, i) => n ? `<span class="spd-${colors[i]}" style="flex:${n}" title="${labels[i]}: ${n} رد"></span>` : '').join('')}</div>
+      <ul class="spd-legend">${buckets.map((n, i) => `<li><i class="spd-${colors[i]}"></i>${labels[i]}<b>${n}</b></li>`).join('')}</ul>` : '<p class="qcx-none">مفيش ردود في الفترة دي.</p>';
+    const pending = acc.pending || [];
+    const row = p => `<li class="${p.unseen ? 'unseen' : ''} ${p.seconds > 3600 ? 'late' : ''}">
+          <span class="spd-wait">${p.seconds < 60 ? 'جديدة' : shortDuration(p.seconds, p.lowerBound)}</span>
+          <span class="spd-who"><b>${escapeHtml(p.customerName || p.customerPhone || 'طالب')}</b>${p.customerName && p.customerPhone ? ` <small dir="ltr">${escapeHtml(p.customerPhone)}</small>` : ''}</span>
+          <span class="spd-last">${p.unseen && p.unreadCount > 1 ? `<b class="spd-count">${p.unreadCount} رسايل</b> ` : ''}«${escapeHtml(p.lastMessage || '...')}»</span></li>`;
+    const unseenList = pending.filter(p => p.unseen);
+    const seenList = pending.filter(p => !p.unseen);
+    const unseenTotal = acc.pendingUnseenCount ?? unseenList.length;
+    const seenTotal = acc.pendingSeenCount ?? seenList.length;
+    const listBlock = (cls, title, hint, items) => `<div class="spd-pending ${cls}">
+        <h5>${title} (${items.total}) <small>— ${hint}</small></h5>
+        <ul>${items.list.map(row).join('')}</ul></div>`;
+    let pendingHtml = '';
+    if (unseenTotal) pendingHtml += listBlock('spd-unseen', '📩 رسايل متفتحتش ولا اتردّ عليها', 'الطالب بعت والسيلز معملش سين أصلًا', { total: unseenTotal, list: unseenList });
+    if (seenTotal) pendingHtml += listBlock('', '👁️ رسايل اتقرت ومتردش عليها', 'السيلز فتح الشات وشاف الرسالة ومردش', { total: seenTotal, list: seenList });
+    if (!pendingHtml) {
+      pendingHtml = acc.pendingSalesReplyCount
+        ? '<div class="spd-pending">⚠️ أعد تشغيل سيرفر الداشبورد عشان تظهر أسماء الطلاب المستنيين رد.</div>'
+        : '<div class="spd-pending spd-ok">✅ مفيش طالب مستني رد</div>';
+    }
+    const ev = evidenceByAccount[acc.accountId];
+    return `<article class="spd-card">
+      <header><h4>${escapeHtml(acc.accountName || 'غير معروف')}</h4>${ev ? `<small>${ev.chats} محادثة · ${count} رد في الفترة</small>` : `<small>${count} رد في الفترة</small>`}</header>
+      <div class="spd-stats">
+        <div class="spd-big spd-${band.cls}"><b>${shortDuration(typical)}</b><span>بيرد عادةً في</span><em>${band.label}</em></div>
+        <div class="spd-big"><b>${fastPct === null ? '—' : `${fastPct}%`}</b><span>من الردود في أقل من 5 دقايق</span></div>
+        <div class="spd-big ${acc.pendingSalesReplyCount ? 'spd-bad' : 'spd-good'}"><b>${acc.pendingSalesReplyCount || 0}</b><span>طالب مستني رد</span>${acc.pendingUnseenCount !== undefined && acc.pendingSalesReplyCount ? `<em>📩 ${acc.pendingUnseenCount} متفتحتش · 👁️ ${acc.pendingSeenCount} اتقرت ومتردش</em>` : ''}${acc.oldestPendingSeconds ? `<em>أقدمهم من ${shortDuration(acc.oldestPendingSeconds, acc.oldestPendingIsLowerBound)}</em>` : ''}</div>
+      </div>
+      <div class="spd-dist"><h5>سرعة كل الردود</h5>${bar}</div>
+      ${pendingHtml}
+    </article>`;
+  };
+
   section.innerHTML = `
-    <h3>كفاية عينة التقييم السلوكي</h3>
-    <p class="evidence-coverage-note">التقييمات الرقمية تُعتمد فقط عند توفر 3 محادثات و10 رسائل سيلز و5 رسائل عملاء على الأقل لضمان الدقة وتفادي الأحكام المتسرعة.</p>
-    ${accountsList.map(acc => `
-      <article class="evidence-coverage-card${acc.status === 'insufficient' ? ' evidence-coverage-card--insufficient' : ''}">
-        <strong>${escapeHtml(acc.accountName || 'الحساب')} — ${acc.status === 'sufficient' ? 'عينة كافية للتقييم' : 'دليل غير كافٍ لدرجة يومية موثوقة'}</strong>
-        <p>${acc.chats} محادثة · ${acc.salesMessages} رسالة سيلز · ${acc.customerMessages} رسالة عميل · ${acc.shortChats} محادثة قصيرة</p>
-        <p style="font-size:0.8rem; color:var(--text-dim);">${escapeHtml(acc.note || '')}</p>
-      </article>
-    `).join('')}
-  `;
+    <p class="spd-note">⏱️ الوقت بيتحسب جوه مواعيد الشغل بس — الليل والإجازات مش بيتحسبوا تأخير. الهدف: الرد في أقل من 5 دقايق.</p>
+    ${accountsList.sort((a, b) => (b.pendingSalesReplyCount || 0) - (a.pendingSalesReplyCount || 0)).map(card).join('')}`;
   return section;
 }
 
@@ -753,16 +1340,20 @@ function renderAudioEvidence(items) {
   const section = document.createElement('section');
   section.className = 'report-audio-evidence';
   section.dir = 'rtl';
+  // الفويسات المسيئة الأول، وبعدها الباقي بترتيبهم.
+  const sorted = [...items].sort((a, b) => Number(Boolean(b.abusive)) - Number(Boolean(a.abusive)));
+  const abusiveCount = items.filter(item => item.abusive).length;
   section.innerHTML = `
     <h3>التقرير الشامل للتسجيلات الصوتية (${items.length} تسجيل)</h3>
-    ${items.map(item => `
+    ${abusiveCount ? `<p class="audio-abusive-banner">🚨 ${abusiveCount} فويس مسيء — معروضين الأول ومحتاجين مراجعة فورية</p>` : ''}
+    ${sorted.map(item => `
       <article class="audio-evidence-card${item.abusive ? ' audio-evidence-card--abusive' : ''}">
         <h4>🎤 رسالة صوتية — ${escapeHtml(item.time || item.timestamp || '')} — ${escapeHtml(item.sender === 'sales' ? item.accountName : item.customerName)}</h4>
         <p class="audio-evidence-classification${item.abusive ? ' audio-evidence-classification--abusive' : ''}">تصنيف المحتوى: ${escapeHtml(item.abuseLabel || 'غير مصنّف')}</p>
         ${item.abuseReason ? `<p class="audio-evidence-reason">${escapeHtml(item.abuseReason)}</p>` : ''}
         <p class="audio-evidence-meta">${item.customerPhone ? `واتساب: ${escapeHtml(item.customerPhone)}` : ''} ${item.durationSec ? `· المدة: ${item.durationSec} ثانية` : ''}</p>
         <strong>التفريغ الصوتي:</strong>
-        <pre class="audio-transcript-raw" dir="auto">${escapeHtml(item.transcript || 'لا يوجد تفريغ متاح.')}</pre>
+        <pre class="audio-transcript-raw${item.abusive ? ' audio-transcript-raw--abusive' : ''}" dir="auto">${escapeHtml(item.transcript || 'لا يوجد تفريغ متاح.')}</pre>
         ${item.tone ? `<p class="audio-evidence-tone">نبرة الصوت: ${escapeHtml(item.tone)}</p>` : ''}
       </article>
     `).join('')}
@@ -817,9 +1408,53 @@ function renderMonthlyScores(scores = []) {
   }).join('');
 }
 
+function renderMarkdownTables(text) {
+  const lines = String(text || '').split('\n');
+  const rendered = [];
+  const isPipeRow = line => /^\s*\|.*\|\s*$/.test(line);
+  const cellsFrom = line => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
+  const isSeparator = line => isPipeRow(line) && cellsFrom(line).every(cell => /^:?-{3,}:?$/.test(cell));
+  const inline = cell => escapeHtml(cell).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  for (let index = 0; index < lines.length;) {
+    if (!isPipeRow(lines[index]) || index + 1 >= lines.length || !isSeparator(lines[index + 1])) {
+      // كل نص خارج الجداول يُهرَّب: التقرير يقتبس رسائل العملاء وقد تحتوي HTML ضار.
+      rendered.push(escapeHtml(lines[index++]));
+      continue;
+    }
+    const headers = cellsFrom(lines[index]);
+    index += 2;
+    const rows = [];
+    while (index < lines.length && isPipeRow(lines[index]) && !isSeparator(lines[index])) {
+      rows.push(cellsFrom(lines[index]));
+      index++;
+    }
+    const head = headers.map(cell => `<th scope="col">${inline(cell)}</th>`).join('');
+    const body = rows.map(cells => `<tr>${headers.map((_, i) => `<td>${inline(cells[i] || '—')}</td>`).join('')}</tr>`).join('');
+    rendered.push(`<div class="report-table-wrap" dir="rtl"><table class="report-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`);
+  }
+  return rendered.join('\n');
+}
+
+// Gemini أحيانًا بيرجّع التقرير كله في سطر واحد → نرجّع فواصل السطور قبل العناوين والنقاط.
+function restoreMarkdownBreaks(text) {
+  let t = String(text || '');
+  // علامة العنوان (###) في نص السطر بدل أوله = النص اتلزق في سطر واحد
+  if (/[^\n#\s][ \t]+#{2,6}\s/.test(t)) {
+    t = t
+      .replace(/\s*(#{2,6}\s)/g, '\n\n$1')
+      .replace(/(#{2,6}\s[^\n]{1,60}?)(?=\s+(?:-\s|\d+\.\s|\|))/g, '$1\n')
+      .replace(/\s+(-\s)/g, '\n$1')
+      .replace(/\s+(\d{1,2}\.\s)/g, '\n$1')
+      .replace(/(#{2,6}\s[^:\n#]{1,40}:)\s*/g, '$1\n')
+      .replace(/\|\s+\|(?=\s*[^\s|])/g, '|\n|')
+      .trim();
+  }
+  return t.replace(/^#{4,6}\s/gm, '### ');
+}
+
 function formatMarkdown(text) {
   if (!text) return '';
-  return text
+  return renderMarkdownTables(restoreMarkdownBreaks(text))
     .replace(/^### (.+)$/gm, '<h3 class="report-h3">$1</h3>')
     .replace(/^## (.+)$/gm, '<h2 class="report-h2">$1</h2>')
     .replace(/^# (.+)$/gm, '<h1 class="report-h1">$1</h1>')
@@ -827,7 +1462,7 @@ function formatMarkdown(text) {
     .replace(/\*\*فرصة لتحسين الأسلوب\*\*/g, '<strong class="report-improvement-flag">فرصة لتحسين الأسلوب</strong>')
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.+?)\*/g, '<em>$1</em>')
-    .replace(/^> ?(.+)$/gm, '<blockquote class="report-quote">$1</blockquote>')
+    .replace(/^&gt; ?(.+)$/gm, '<blockquote class="report-quote">$1</blockquote>')
     .replace(/^[*-] (.+)$/gm, '<li class="report-bullet">$1</li>')
     .replace(/^(\d+)\. (.+)$/gm, '<li class="numbered"><span class="num">$1.</span> $2</li>')
     .replace(/^---+$/gm, '<hr class="report-divider">')

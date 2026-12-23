@@ -12,7 +12,8 @@
  */
 
 const { ipcRenderer } = require('electron');
-const DATA_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+// أقدم رسالة نسحبها: تُضبط من الـ Main Process حسب DATA_RETENTION_DAYS (الافتراضي: كل السجل).
+let historyCutoffSeconds = 0;
 
 // Keep the preload self-contained: sandboxed Electron preloads only support a
 // small allowlist of require() modules and cannot load local CommonJS files.
@@ -38,14 +39,14 @@ function stableHash(value) {
 }
 
 function isWithinDataRetention(timestampSeconds) {
-  const milliseconds = Number(timestampSeconds) * 1000;
-  return Number.isFinite(milliseconds) && milliseconds >= Date.now() - DATA_RETENTION_MS;
+  const seconds = Number(timestampSeconds);
+  return Number.isFinite(seconds) && seconds >= historyCutoffSeconds;
 }
 
 // ─── معلومات الحساب ──────────────────────────────────────────────────────────
 let accountId   = null;
 let accountName = null;
-let audioTimestampCutoffSeconds = Math.floor((Date.now() - DATA_RETENTION_MS) / 1000);
+let audioTimestampCutoffSeconds = 0;
 let captureHookStatus = 'waiting-account-info';
 let dispatchedMessageCount = 0;
 let dispatchedAudioCount = 0;
@@ -77,7 +78,9 @@ ipcRenderer.on('set-account-info', (_e, info) => {
   accountId   = info.accountId;
   accountName = info.accountName;
   if (Number.isFinite(info.audioTimestampCutoff)) audioTimestampCutoffSeconds = info.audioTimestampCutoff;
+  if (Number.isFinite(info.historyCutoff)) historyCutoffSeconds = info.historyCutoff;
   console.log(`[Whatsi] Account set: ${accountName} (${accountId})`);
+  scheduleHistoryBackfill();
   sendCaptureHeartbeat();
 });
 
@@ -86,6 +89,7 @@ window.__whatsiSetAccount = (id, name, cutoffSeconds) => {
   accountName = name;
   if (Number.isFinite(cutoffSeconds)) audioTimestampCutoffSeconds = cutoffSeconds;
   console.log(`[Whatsi] Account set (js): ${accountName}`);
+  scheduleHistoryBackfill();
   sendCaptureHeartbeat();
 };
 
@@ -225,7 +229,11 @@ function queryLidOnWhatsApp(wid) {
     await new Promise(resolve => setTimeout(resolve, 250));
     const query = window.require?.('WAWebQueryExistsJob');
     if (typeof query?.queryWidExists !== 'function') return null;
-    return query.queryWidExists(wid);
+    // حد أقصى 5 ثواني: لو واتساب ما ردّش، نكمل بدل ما الطابور كله يقف للأبد.
+    return Promise.race([
+      query.queryWidExists(wid),
+      new Promise(resolve => setTimeout(() => resolve(null), 5000))
+    ]);
   });
   lidLookupQueue = lookup.catch(() => null);
   return lookup;
@@ -299,6 +307,18 @@ async function getCustomerPhoneNumber(chatId, chat, allowRemoteLookup = true) {
   // A visible contact name may itself be a phone number; accept it only when
   // the whole value is numeric/formatted phone text, never extract from names.
   return getPhoneFromPhoneField(safeModelValue(chat, 'name') || chat?.name);
+}
+
+// رقم الطالب: نجيبه محليًا فورًا. لو مش متاح، نسجل الرسالة حالًا ونكمل البحث في الخلفية
+// ونحدّث الرقم بعدين (customer-phone-resolved) — عشان حفظ الرسايل والفويسات ميستناش أبدًا.
+async function getPhoneWithoutBlocking(chatId, chat, allowRemoteLookup) {
+  const phone = await getCustomerPhoneNumber(chatId, chat, false);
+  if (!phone && allowRemoteLookup) {
+    getCustomerPhoneNumber(chatId, chat, true)
+      .then(resolved => { if (resolved) saveResolvedPhone({ id: accountId || 'account-default' }, chatId, resolved); })
+      .catch(() => {});
+  }
+  return phone;
 }
 
 function saveResolvedPhone(account, chatId, phone) {
@@ -407,16 +427,12 @@ async function recoverRecentMessages(collection = hookedMsgCollection) {
       messageRecoveryRequested = false;
       const rawModels = collection.getModelsArray?.() || collection.models || [];
       const models = Array.isArray(rawModels) ? rawModels : Object.values(rawModels);
-      const cutoffSeconds = Math.floor((Date.now() - DATA_RETENTION_MS) / 1000);
-      const recent = models.filter(model => {
-        const timestamp = Number(safeModelValue(model, 't'));
-        return Number.isFinite(timestamp) && timestamp >= cutoffSeconds;
-      });
+      const recent = models.filter(model => isWithinDataRetention(safeModelValue(model, 't')));
       for (let index = 0; index < recent.length; index += 20) {
         await Promise.all(recent.slice(index, index + 20)
           .map(model => onMsgModel(model, { allowRemoteLookup: false, startupBackfill: true })));
       }
-      console.log(`[Whatsi] Recovered ${recent.length} in-memory messages from the last 7 days.`);
+      console.log(`[Whatsi] Recovered ${recent.length} in-memory messages.`);
     } while (messageRecoveryRequested && collection === hookedMsgCollection);
   } catch (error) {
     console.error('[Whatsi] Recent-message recovery failed:', error?.message || error);
@@ -572,7 +588,8 @@ async function onAudioModel(model, options = {}) {
     const rawId = serializeMessageId(model);
     const tSec  = model.get?.('t') ?? model.t ?? Math.floor(Date.now() / 1000);
     if (!isWithinDataRetention(tSec)) return;
-    const allowTranscription = !options.startupBackfill && Number(tSec) >= audioTimestampCutoffSeconds;
+    // كل فويس داخل فترة الحفظ يتفرّغ، سواء وصل لايف أو اتسحب من السجل/المزامنة.
+    const allowTranscription = Number(tSec) >= audioTimestampCutoffSeconds;
     const chatId = model.id?.remote?._serialized
                 ?? model.get?.('id')?.remote?._serialized ?? '';
     if (isNonCustomerChat(chatId)) return;
@@ -580,7 +597,8 @@ async function onAudioModel(model, options = {}) {
                || model.get?.('id')?.fromMe === true
                || model.fromMe === true;
     const sender = isOut ? 'sales' : 'customer';
-    const durationSec = model.get?.('duration') ?? model.duration ?? null;
+    const rawDuration = Number(model.get?.('duration') ?? model.duration);
+    const durationSec = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : null;
     const encFilehash = model.get?.('encFilehash') ?? model.encFilehash ?? '';
     const mimetype = model.get?.('mimetype') ?? model.mimetype ?? '';
     const fileLength = model.get?.('size') ?? model.size ?? 0;
@@ -591,11 +609,11 @@ async function onAudioModel(model, options = {}) {
     const chat = model.get?.('chat')
               ?? window.require?.('WAWebCollections')?.Chat?.get?.(chatId);
     const fingerprint = messageId;
-    if (sentAudio.has(fingerprint)) return;
+    if (sentAudio.has(fingerprint) && !options.keyRetry) return;
     sentAudio.add(fingerprint);
     if (sentAudio.size > 2000) sentAudio.clear();
 
-    const customerPhone = await getCustomerPhoneNumber(chatId, chat, allowTranscription && options.allowRemoteLookup !== false);
+    const customerPhone = await getPhoneWithoutBlocking(chatId, chat, !options.startupBackfill && options.allowRemoteLookup !== false);
     if (customerPhone) saveResolvedPhone({ id: accountId || 'account-default' }, chatId, customerPhone);
     if (options.resolveOnly) return;
 
@@ -628,8 +646,14 @@ async function onAudioModel(model, options = {}) {
                   ?? model.get?.('deprecatedMms3Url') ?? model.deprecatedMms3Url
                   ?? null;
 
-    if (mediaKey && (directPath || mediaUrl)) {
+    const hasKeys = Boolean(mediaKey && (directPath || mediaUrl));
+    if (hasKeys) {
       console.log(`[Whatsi] 🎤 Audio keys available — sending to Main for decryption`);
+    } else if (allowTranscription && (options.keyRetry || 0) < 40) {
+      // فويس لسه بيترفع (خصوصًا اللي السيلز بيبعته): المفتاح والمدة بييجوا بعد ثواني.
+      // نسجله دلوقتي ونرجع نشوفه كل 3 ثواني لحد دقيقتين، وأول ما المفتاح يظهر نبعته للتفريغ.
+      setTimeout(() => { void onAudioModel(model, { ...options, keyRetry: (options.keyRetry || 0) + 1 }); }, 3000);
+      if (options.keyRetry) return;
     } else {
       console.warn(`[Whatsi] 🎤 Audio missing mediaKey or URL — metadata only`);
     }
@@ -662,6 +686,7 @@ async function onAudioModel(model, options = {}) {
 
   } catch (e) {
     console.error('[Whatsi] onAudioModel error:', e.message);
+    ipcRenderer.send('capture-error', { accountId, kind: 'audio', error: String(e && e.message || e) });
   }
 }
 
@@ -680,9 +705,18 @@ async function onMsgModel(model, options = {}) {
     // ─── رسائل نصية ─────────────────────────────────────────────────────────
     const allowedTypes = ['chat', 'text', 'extended_text', 'buttons_response',
                           'list_response', 'template_button_reply', ''];
-    if (type && !allowedTypes.includes(type)) return;
+    const mediaLabels = { image: 'صورة', video: 'فيديو', document: 'مستند', sticker: 'ملصق', location: 'موقع', vcard: 'جهة اتصال' };
+    if (type && !allowedTypes.includes(type) && !mediaLabels[type]) return;
 
-    const body = model.get?.('body') ?? model.body ?? model.get?.('caption') ?? '';
+    let body;
+    if (mediaLabels[type]) {
+      // الصور والمستندات مهمة في ملف الطالب (شهادات، جوازات...): نسجلها كنص وصفي مع الكابشن.
+      const caption = model.get?.('caption') ?? model.caption ?? '';
+      const fileName = type === 'document' ? (model.get?.('filename') ?? model.filename ?? '') : '';
+      body = `[${mediaLabels[type]}${fileName ? `: ${fileName}` : ''}]${caption ? ` ${caption}` : ''}`;
+    } else {
+      body = model.get?.('body') ?? model.body ?? model.get?.('caption') ?? '';
+    }
     if (!body || String(body).trim().length === 0) return;
 
     const tSec = model.get?.('t') ?? model.t ?? Math.floor(Date.now() / 1000);
@@ -714,7 +748,7 @@ async function onMsgModel(model, options = {}) {
 
       const chat = model.get?.('chat')
                 ?? window.require?.('WAWebCollections')?.Chat?.get?.(chatId);
-      customerPhone = await getCustomerPhoneNumber(chatId, chat, allowRemoteLookup);
+      customerPhone = await getPhoneWithoutBlocking(chatId, chat, allowRemoteLookup);
       if (customerPhone) saveResolvedPhone({ id: accountId || 'account-default' }, chatId, customerPhone);
       if (options.resolveOnly) return;
 
@@ -745,6 +779,123 @@ async function onMsgModel(model, options = {}) {
     console.error('[Whatsi] Message capture failed:', error?.message || error);
   }
 }
+
+// ─── سحب السجل الكامل لكل الشاتات (مرة لكل حساب، أو عند الطلب) ─────────────
+// واتساب ويب بيحمّل آخر رسايل بس من كل شات؛ هنا بنطلب الرسايل الأقدم من الموبايل
+// شات شات وبهدوء (تأخير بين كل طلب) لحد ما نوصل لأول رسالة أو لحد فترة الحفظ.
+const HISTORY_STEP_DELAY_MS = 700;
+const HISTORY_MAX_ROUNDS_PER_CHAT = 60; // كل جولة ≈ 50 رسالة → حتى ~3000 رسالة للشات
+let historyBackfillRunning = false;
+let historyBackfillTimer = null;
+
+function historyDoneKey() { return `__whatsiHistoryDone:${accountId || 'account-default'}`; }
+
+function reportHistoryProgress(progress) {
+  ipcRenderer.send('history-backfill-progress', { accountId, accountName, ...progress });
+}
+
+function scheduleHistoryBackfill(force = false) {
+  if (historyBackfillTimer) clearTimeout(historyBackfillTimer);
+  historyBackfillTimer = setTimeout(() => { void backfillHistory(force); }, force ? 500 : 20000);
+}
+
+async function backfillHistory(force = false) {
+  if (historyBackfillRunning || !accountId) return;
+  if (!force) {
+    try { if (localStorage.getItem(historyDoneKey())) return; } catch (_) {}
+  }
+  if (!collectionHooked) { scheduleHistoryBackfill(force); return; }
+
+  let loader;
+  try { loader = window.require('WAWebChatLoadMessages'); } catch (_) {}
+  const collections = window.require?.('WAWebCollections');
+  const ChatCollection = collections?.Chat || collections?.default?.Chat;
+  if (typeof loader?.loadEarlierMsgs !== 'function' || !ChatCollection) {
+    console.warn('[Whatsi] History backfill unavailable in this WhatsApp build.');
+    reportHistoryProgress({ status: 'unavailable' });
+    return;
+  }
+
+  historyBackfillRunning = true;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    const chats = (ChatCollection.getModelsArray?.() || ChatCollection.models || [])
+      .filter(chat => !isNonCustomerChat(serializeWhatsAppId(safeModelValue(chat, 'id'))));
+    let loadedMessages = 0;
+    reportHistoryProgress({ status: 'running', done: 0, total: chats.length, messages: 0 });
+    for (let index = 0; index < chats.length; index++) {
+      const chat = chats[index];
+      for (let round = 0; round < HISTORY_MAX_ROUNDS_PER_CHAT; round++) {
+        const msgs = chat.msgs;
+        const models = msgs?.getModelsArray?.() || [];
+        const oldest = models.length ? Number(safeModelValue(models[0], 't')) : Infinity;
+        if (models.length && oldest < historyCutoffSeconds) break;
+        if (msgs?.msgLoadState?.noEarlierMsgs) break;
+        let loaded;
+        try { loaded = await loader.loadEarlierMsgs(chat, msgs); }
+        catch (error) { console.warn('[Whatsi] loadEarlierMsgs failed:', error?.message || error); break; }
+        if (!loaded || !loaded.length) break;
+        loadedMessages += loaded.length;
+        await sleep(HISTORY_STEP_DELAY_MS);
+      }
+      // الرسايل اللي اتحملت بتدخل Msg collection وبتتسجل من الـ hook؛ نمرّ عليها كمان للتأكيد.
+      const all = chat.msgs?.getModelsArray?.() || [];
+      for (let i = 0; i < all.length; i += 25) {
+        await Promise.all(all.slice(i, i + 25).map(model => onMsgModel(model, { allowRemoteLookup: false })));
+      }
+      if ((index + 1) % 5 === 0 || index === chats.length - 1) {
+        reportHistoryProgress({ status: 'running', done: index + 1, total: chats.length, messages: loadedMessages });
+      }
+      await sleep(HISTORY_STEP_DELAY_MS);
+    }
+    try { localStorage.setItem(historyDoneKey(), new Date().toISOString()); } catch (_) {}
+    reportHistoryProgress({ status: 'done', done: chats.length, total: chats.length, messages: loadedMessages });
+    console.log(`[Whatsi] History backfill finished: ${chats.length} chats, ${loadedMessages} earlier messages loaded.`);
+  } catch (error) {
+    console.error('[Whatsi] History backfill failed:', error?.message || error);
+    reportHistoryProgress({ status: 'error', error: String(error?.message || error) });
+  } finally {
+    historyBackfillRunning = false;
+  }
+}
+window.__whatsiBackfillHistory = force => scheduleHistoryBackfill(force !== false);
+
+// ─── تنزيل فويس عن طريق واتساب ويب نفسه ─────────────────────────────────────
+// رابط التحميل المباشر بيخلص بعد فترة (HTTP 403). واتساب ويب يقدر يطلب من الموبايل يعيد
+// رفع الفويس ويفك تشفيره، فبنستخدمه كبديل ونرجّع الملف للـ Main Process.
+ipcRenderer.on('fetch-audio-request', async (_e, { requestId, messageId }) => {
+  const reply = payload => ipcRenderer.send('fetch-audio-response', { requestId, ...payload });
+  try {
+    const collections = window.require?.('WAWebCollections');
+    const Msg = collections?.Msg || collections?.default?.Msg;
+    let model = Msg?.get?.(messageId);
+    if (!model && typeof Msg?.getMessagesById === 'function') {
+      const found = await Msg.getMessagesById([messageId]);
+      model = found?.messages?.[0];
+    }
+    if (!model) return reply({ error: 'الرسالة مش محمّلة في واتساب ويب' });
+
+    const stage = () => String(model.mediaData?.mediaStage || '');
+    if (stage() !== 'RESOLVED' && typeof model.downloadMedia === 'function') {
+      // rmrReason=1 = اطلب من الموبايل يعيد رفع الميديا لو اتمسحت من السيرفر
+      await model.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1, isUserInitiated: true });
+    }
+    if (/ERROR/i.test(stage())) return reply({ error: 'واتساب رفض التحميل: ' + stage() });
+
+    const manager = window.require?.('WAWebDownloadManager')?.downloadManager;
+    if (typeof manager?.downloadAndMaybeDecrypt !== 'function') return reply({ error: 'DownloadManager غير متاح' });
+    const get = key => model.get?.(key) ?? model[key];
+    const buffer = await manager.downloadAndMaybeDecrypt({
+      directPath: get('directPath'), encFilehash: get('encFilehash'), filehash: get('filehash'),
+      mediaKey: get('mediaKey'), mediaKeyTimestamp: get('mediaKeyTimestamp'), type: get('type'),
+      signal: new AbortController().signal
+    });
+    if (!buffer || !buffer.byteLength) return reply({ error: 'ملف فاضي' });
+    reply({ data: new Uint8Array(buffer) });
+  } catch (error) {
+    reply({ error: String(error?.message || error) });
+  }
+});
 
 // ─── محاولة دورية لـ hook الـ Collection ─────────────────────────────────────
 // نبدأ بمحاولات بطيئة (3 ثواني) حتى يكتمل تحميل واتساب

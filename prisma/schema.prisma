@@ -47,6 +47,7 @@ model AudioMessage {
 
   @@unique([accountId, messageId], map: "idx_audio_account_message")
   @@index([accountId, timestamp], map: "idx_audio_account_timestamp")
+  @@index([timestamp], map: "idx_audio_timestamp")
   @@map("audio_messages")
 }
 
@@ -155,8 +156,15 @@ model CustomerProfile {
   brief            String?   @default("")
   status           String?   @default("active")
   updatedAt        DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  accountId        String?   @map("account_id")
+  qcScore          Int?      @map("qc_score")
+  qcPayload        Json?     @map("qc_payload") @db.JsonB
+  qcEvaluatedAt    DateTime? @map("qc_evaluated_at") @db.Timestamptz(6)
+  qcSourceAt       DateTime? @map("qc_source_at") @db.Timestamptz(6)
+  playbookVersion  String?   @map("playbook_version") @db.VarChar(40)
 
   @@index([customerPhone], map: "idx_customer_profiles_phone")
+  @@index([qcEvaluatedAt(sort: Desc)], map: "idx_customer_profiles_qc")
   @@index([updatedAt], map: "idx_customer_profiles_updated_at")
   @@map("customer_profiles")
 }

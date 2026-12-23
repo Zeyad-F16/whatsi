@@ -11,7 +11,7 @@
 const { app, BrowserWindow, ipcMain, session, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { Queue, Worker } = require('bullmq');
+const { Queue, Worker, UnrecoverableError } = require('bullmq');
 const { formatCairoTime, formatCairoDateTime, getCairoDateRange, calculateBusinessSeconds, isConcludingCustomerMessage } = require('./timezone');
 
 // تحميل متغيرات البيئة من .env
@@ -19,6 +19,27 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 const DATA_RETENTION_DAYS = Math.max(1, Number(process.env.DATA_RETENTION_DAYS || 7));
 const DATA_RETENTION_MS = DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const audioTimestampCutoff = Math.floor((Date.now() - DATA_RETENTION_MS) / 1000);
+// أقدم رسالة يسحبها التطبيق من سجل واتساب (DATA_RETENTION_DAYS=36500 تعني كل السجل).
+const historyCutoff = DATA_RETENTION_DAYS >= 36500 ? 0 : audioTimestampCutoff;
+const AUDIO_MAX_ROUNDS = Math.max(1, Number(process.env.AUDIO_MAX_ROUNDS || 3));
+
+// ===== سجل أخطاء دائم (whatsi.log في مجلد بيانات التطبيق) عشان أي مشكلة في الالتقاط أو التفريغ تبان =====
+function logToFile(...parts) {
+  try {
+    const line = `[${new Date().toISOString()}] ${parts.map(p => (p instanceof Error ? p.stack || p.message : typeof p === 'string' ? p : JSON.stringify(p))).join(' ')}\n`;
+    fs.appendFileSync(path.join(app.getPath('userData'), 'whatsi.log'), line);
+  } catch (_) {}
+}
+for (const level of ['error', 'warn']) {
+  const original = console[level].bind(console);
+  console[level] = (...args) => { original(...args); logToFile(level.toUpperCase(), ...args); };
+}
+const originalLog = console.log.bind(console);
+console.log = (...args) => {
+  originalLog(...args);
+  const first = String(args[0] || '');
+  if (/^\[(Queue|History|Capture Health|Main\] Audio|ChatQC)/.test(first)) logToFile('INFO', ...args);
+};
 
 // ===== إعدادات محرك Chromium لمنع رسائل الكاش غير المؤثرة في التيرمينال =====
 app.commandLine.appendSwitch('log-level', '3'); // إخفاء رسائل Chromium C++ الداخلية
@@ -159,8 +180,8 @@ async function publishPendingAudioJobs() {
         if (await existing.getState() === 'failed') await existing.retry('failed', { resetAttemptsMade: true });
       } else {
         await audioQueue.add('download-transcribe-audio', job.payload, {
-          jobId: job.job_id, attempts: 5,
-          backoff: { type: 'exponential', delay: 3000 },
+          jobId: job.job_id, attempts: 6,
+          backoff: { type: 'exponential', delay: 20000 },
         removeOnComplete: true, removeOnFail: 1000
         });
       }
@@ -193,9 +214,13 @@ async function initializeServices() {
   });
   audioWorker.on('failed', (job, err) => {
     console.error(`[Queue] Audio job ${job?.id} failed:`, err.message);
-    if (job && job.attemptsMade >= Number(job.opts.attempts || 1)) {
-      db.markAudioJobForRetry(job.data.audioId).then(publishPendingAudioJobs).catch(dbErr => console.error('[Queue] Could not reschedule failed audio:', dbErr.message));
-    }
+    // لا نعيد المحاولة للأبد: ملف اتمسح من واتساب ومحدش قدر يجيبه، أو فشل بعد كذا جولة = نوقف ونسجل السبب.
+    const permanent = err.name === 'UnrecoverableError' || /HTTP (?:403|404|410)|No download URL|bad decrypt|empty or invalid/i.test(err.message);
+    if (!job || (!permanent && job.attemptsMade < Number(job.opts.attempts || 1))) return;
+    const handler = permanent
+      ? db.markAudioJobFailed(job.data.audioId, err.message)
+      : db.markAudioJobForRetry(job.data.audioId, AUDIO_MAX_ROUNDS, err.message);
+    handler.then(publishPendingAudioJobs).catch(dbErr => console.error('[Queue] Could not reschedule failed audio:', dbErr.message));
   });
   audioWorker.on('error', err => console.error('[Queue] Worker connection error:', err.message));
   await audioWorker.waitUntilReady();
@@ -336,6 +361,59 @@ function ensureAudioDir() {
 /**
  * يستقبل ملف صوت (ArrayBuffer) من preload، يحفظه OGG، ثم يُطلق تحليل Gemini.
  */
+// تقدم سحب السجل القديم من كل حساب → يتعرض في واجهة التطبيق.
+ipcMain.on('history-backfill-progress', (_event, progress) => {
+  if (progress?.status === 'done' || progress?.status === 'error' || progress?.status === 'unavailable') {
+    console.log(`[History] ${progress.accountName || progress.accountId}: ${progress.status} ${progress.done || 0}/${progress.total || 0} chats, ${progress.messages || 0} older messages`);
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history-backfill-progress', progress);
+});
+
+// طلب يدوي من الواجهة: اسحب السجل الكامل للحساب ده من جديد.
+ipcMain.on('request-history-backfill', (_event, { webContentsId }) => {
+  try {
+    const wc = require('electron').webContents.fromId(webContentsId);
+    if (wc && !wc.isDestroyed()) wc.executeJavaScript('window.__whatsiBackfillHistory && window.__whatsiBackfillHistory(true)').catch(() => {});
+  } catch (err) {
+    console.error('[History] Could not start backfill:', err.message);
+  }
+});
+
+// طلب ملف فويس من الـ webview بتاع الحساب، والرد بييجي على fetch-audio-response.
+const pendingAudioFetches = new Map();
+let audioFetchSeq = 0;
+ipcMain.on('fetch-audio-response', (_event, data = {}) => {
+  const pending = pendingAudioFetches.get(data.requestId);
+  if (!pending) return;
+  pendingAudioFetches.delete(data.requestId);
+  clearTimeout(pending.timer);
+  if (data.error || !data.data) pending.reject(new Error(data.error || 'لا يوجد ملف'));
+  else pending.resolve(Buffer.from(data.data));
+});
+
+function fetchAudioThroughWhatsApp(accountId, messageId) {
+  if (!messageId || String(messageId).startsWith('fallback:')) return Promise.reject(new Error('معرّف الرسالة غير متاح'));
+  const { webContents } = require('electron');
+  let target = null;
+  for (const [wcId, info] of webviewInfoMap) {
+    if (info.accountId === accountId) {
+      const wc = webContents.fromId(wcId);
+      if (wc && !wc.isDestroyed()) { target = wc; break; }
+    }
+  }
+  if (!target) return Promise.reject(new Error('حساب الواتساب ده مش مفتوح في التطبيق'));
+  const requestId = `fa-${++audioFetchSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pendingAudioFetches.delete(requestId); reject(new Error('واتساب ويب ما ردّش خلال 90 ثانية')); }, 90000);
+    pendingAudioFetches.set(requestId, { resolve, reject, timer });
+    target.send('fetch-audio-request', { requestId, messageId });
+  });
+}
+
+ipcMain.on('capture-error', (_event, data = {}) => {
+  console.error(`[Capture] ${data.kind || 'message'} capture failed in ${data.accountId || '?'}:`, data.error || '');
+});
+
 ipcMain.on('new-audio-captured', async (_event, data) => {
   if (!db) return;
   try {
@@ -362,7 +440,21 @@ async function processAudioJob(job) {
   ensureAudioDir();
   let filePath = existingRecord.file_path && fs.existsSync(existingRecord.file_path) ? existingRecord.file_path : null;
   if (!filePath && data.mediaKey && (data.directPath || data.mediaUrl)) {
-    const decrypted = await downloadAndDecryptAudio(data);
+    let decrypted;
+    try {
+      decrypted = await downloadAndDecryptAudio(data);
+    } catch (err) {
+      if (!/HTTP (?:403|404|410)/.test(err.message)) throw err;
+      // الرابط المباشر خلص → نخلي واتساب ويب يجيب الفويس (ويطلب من الموبايل يعيد رفعه لو لازم).
+      const messageId = existingRecord.message_id;
+      const accountId = existingRecord.account_id || data.accountId;
+      try {
+        decrypted = await fetchAudioThroughWhatsApp(accountId, messageId);
+        console.log(`[Main] Audio ${data.audioId} fetched through WhatsApp Web after ${err.message}`);
+      } catch (fallbackErr) {
+        throw new UnrecoverableError(`${err.message}; WhatsApp Web: ${fallbackErr.message}`);
+      }
+    }
     if (!decrypted || decrypted.length <= 100) throw new Error('Downloaded audio is empty or invalid');
     filePath = path.join(AUDIO_DIR, 'audio_' + data.audioId + '.ogg');
     const tempPath = filePath + '.tmp';
@@ -383,7 +475,7 @@ async function processAudioJob(job) {
     deleteAudioFiles([filePath]);
     return { expired: true };
   }
-  const result = await getGemini().transcribeAudio(filePath, data.sender, data.accountName, data.customerName, data.accountId);
+  const result = await getGemini().transcribeAudio(filePath, data.sender, data.accountName, data.customerName, data.accountId, data.mimetype);
   if (!result.success) throw new Error(result.error || 'Audio transcription failed');
   await db.updateAudioTranscript(data.audioId, result.transcript, result.toneAnalysis);
   await db.completeAudioJob(data.audioId);
@@ -402,19 +494,31 @@ async function downloadAndDecryptAudio(data) {
   const crypto = require('crypto');
 
   // ─── 1. بناء URL التنزيل ──────────────────────────────────────────────────
-  let downloadUrl = data.mediaUrl;
+  // directPath مثل: /v/t62.7118-24/filename.enc?ccb=... — بنجرب كل الروابط المتاحة بالترتيب.
+  const candidates = [...new Set([
+    data.directPath ? `https://mmg.whatsapp.net${data.directPath}` : null,
+    data.mediaUrl || null
+  ].filter(Boolean))];
+  if (!candidates.length) throw new Error('No download URL available');
 
-  if (!downloadUrl && data.directPath) {
-    // directPath مثل: /v/t62.7118-24/filename.enc?ccb=...
-    downloadUrl = `https://mmg.whatsapp.net${data.directPath}`;
+  let encBuffer = null;
+  let lastError = null;
+  for (const downloadUrl of candidates) {
+    try {
+      console.log(`[Main] Downloading audio from: ${downloadUrl.slice(0, 80)}...`);
+      encBuffer = await downloadEncryptedMedia(downloadUrl);
+      break;
+    } catch (err) {
+      lastError = err;
+    }
   }
+  if (!encBuffer) throw lastError || new Error('No download URL available');
+  return decryptWhatsAppAudio(encBuffer, data.mediaKey);
+}
 
-  if (!downloadUrl) throw new Error('No download URL available');
-
-  console.log(`[Main] Downloading audio from: ${downloadUrl.slice(0, 80)}...`);
-
-  // ─── 2. تنزيل الملف المشفر ───────────────────────────────────────────────
-  const encBuffer = await new Promise((resolve, reject) => {
+function downloadEncryptedMedia(downloadUrl) {
+  const https = require('https');
+  return new Promise((resolve, reject) => {
     const req = https.get(downloadUrl, {
       headers: {
         'User-Agent': 'WhatsApp/2.24.6.77 Mozilla/5.0',
@@ -435,12 +539,15 @@ async function downloadAndDecryptAudio(data) {
     req.on('error', reject);
     req.on('timeout', () => { req.destroy(); reject(new Error('Download timeout')); });
   });
+}
 
+function decryptWhatsAppAudio(encBuffer, mediaKey) {
+  const crypto = require('crypto');
   console.log(`[Main] Downloaded ${encBuffer.length} bytes (encrypted)`);
 
   // ─── 3. فك التشفير بـ HKDF + AES-256-CBC ────────────────────────────────
   // mediaKey هو base64
-  const mediaKeyBytes = Buffer.from(data.mediaKey, 'base64');
+  const mediaKeyBytes = Buffer.from(mediaKey, 'base64');
 
   // HKDF لتوسيع الـ key لـ 112 بايت
   // info: "WhatsApp Audio Keys" للصوت و PTT
@@ -503,7 +610,7 @@ ipcMain.on('register-webview', (event, { webContentsId, accountId, accountName }
   try {
     const wc = require('electron').webContents.fromId(webContentsId);
     if (wc && !wc.isDestroyed()) {
-      wc.send('set-account-info', { accountId, accountName, audioTimestampCutoff });
+      wc.send('set-account-info', { accountId, accountName, audioTimestampCutoff, historyCutoff });
       console.log(`[Main] Account info sent to webview: ${accountName} (${accountId})`);
       wc.executeJavaScript('typeof window.__whatsiSetAccount')
         .then(type => console.log(`[Capture Health] preload-api account=${accountName} (${accountId}) type=${type}`))
@@ -779,13 +886,13 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   ]);
   const now = Date.now();
   const [periodStartIso, periodEndIso] = period === 'last7days'
-    ? [new Date(now - DATA_RETENTION_MS).toISOString(), new Date(now).toISOString()]
+    ? [new Date(now - db.LAST7_MS).toISOString(), new Date(now).toISOString()]
     : period === 'last48h'
       ? [new Date(now - 48 * 60 * 60 * 1000).toISOString(), new Date(now).toISOString()]
       : getCairoDateRange(selectedDate);
   const periodStart = Date.parse(periodStartIso);
   const periodEnd = Math.min(Date.parse(periodEndIso), now);
-  const observationHours = period === 'last7days' ? (DATA_RETENTION_DAYS * 24) : period === 'last48h' ? 48 : 24;
+  const observationHours = period === 'last7days' ? Math.round(db.LAST7_MS / 3600000) : period === 'last48h' ? 48 : 24;
   const schedules = getAccountScheduleMap();
   const excludedPhones = getExcludedPhonesNormalized();
   const isExcluded = row => {
@@ -832,8 +939,8 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   const oldManifest = cached && cached.processedManifest || { text: {}, audio: {} };
   const oldTextManifest = oldManifest.text || {};
   const oldAudioManifest = oldManifest.audio || {};
-  const newMessages = messages.filter(row => oldTextManifest[String(row.id)] !== manifest.text[String(row.id)]);
-  const newAudioRows = audioRows.filter(row => oldAudioManifest[String(row.id)] !== manifest.audio[String(row.id)]);
+  const newMessages = validMessages.filter(row => oldTextManifest[String(row.id)] !== manifest.text[String(row.id)]);
+  const newAudioRows = validAudioRows.filter(row => oldAudioManifest[String(row.id)] !== manifest.audio[String(row.id)]);
   const hasNewInputs = newMessages.length > 0 || newAudioRows.length > 0;
   const messageTimesByAccount = buildCurrentMessageTimes(messages, audioRows);
   const currentStats = {
@@ -863,9 +970,9 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   }
 
   getGemini();
-  const fullText = cached ? null : await db.formatMessagesForGemini(accountId || null, selectedDate, period, messages, messages);
+  const fullText = cached ? null : await db.formatMessagesForGemini(accountId || null, selectedDate, period, validMessages, validMessages);
   const deltaText = cached
-    ? await db.formatMessagesForGemini(accountId || null, selectedDate, period, newMessages, messages)
+    ? await db.formatMessagesForGemini(accountId || null, selectedDate, period, newMessages, validMessages)
     : fullText;
   const textActivity = cached ? (dateStats.perAccount || {}) : (fullText.stats.perAccount || {});
   const reportStats = { ...dateStats, textActivityByAccount: textActivity,
@@ -878,7 +985,13 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
       deltaText.text || 'لا توجد رسائل نصية جديدة؛ يوجد تحديث صوتي موضح أدناه.',
       { ...reportStats, deltaChats: deltaText.stats.chats || newAudioRows.length },
       reportDate, audioSummary, cached.scores || [], accountId || null, period);
-    if (!delta.success) return { success: false, error: delta.error, stats: currentStats };
+    if (!delta.success) {
+      const gated = applyEvidenceGate(cached.report, cached.scores, evidenceByAccount);
+      return { ...cached, report: gated.report, scores: gated.scores, date: selectedDate, period, currentStats,
+        leadCount: contacts.leadCount, followupCount: contacts.followupCount,
+        monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
+        audioEvidence: buildAudioEvidence(audioRows), cached: true, pendingUpdateError: delta.error };
+    }
     const deltaAppendix = hasUsefulReportAppendix(delta.appendix)
       ? `\n\n---\n\n### ملحق تحديث — رسائل جديدة منذ آخر استخراج\n\n${delta.appendix.trim()}`
       : '';
@@ -889,7 +1002,7 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   } else {
     report = await gemini.analyzeDailyChats(
       fullText.text || 'لا توجد رسائل نصية في هذه الفترة؛ توجد تسجيلات صوتية موضحة أدناه.',
-      reportStats, reportDate, buildAudioSummary(audioRows), accountId || null, period);
+      reportStats, reportDate, buildAudioSummary(validAudioRows), accountId || null, period);
   }
 
   if (report.success) {
@@ -914,7 +1027,7 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
     report.monthlyScores = await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null);
     if (['last48h', 'last7days'].includes(period)) {
       const timestamps = [...messages.map(row => row.timestamp), ...audioRows.map(row => row.timestamp)].map(value => new Date(value).getTime()).filter(Number.isFinite);
-      if (timestamps.length) report.cacheValidUntil = new Date(timestamps.reduce((earliest, value) => Math.min(earliest, value), Infinity) + DATA_RETENTION_MS).toISOString();
+      if (timestamps.length) report.cacheValidUntil = new Date(timestamps.reduce((earliest, value) => Math.min(earliest, value), Infinity) + (period === 'last7days' ? db.LAST7_MS : 48 * 60 * 60 * 1000)).toISOString();
     }
     if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
   }

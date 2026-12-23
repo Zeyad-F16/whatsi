@@ -1915,3 +1915,260 @@ webview.active {
   }
 }
 
+
+/* ===== لوحة QC الواضحة (تقرير الجودة) ===== */
+.qcx { display:flex; flex-direction:column; gap:16px; margin-bottom:18px; }
+.qcx-loading, .qcx-empty { color:var(--text-secondary); padding:18px; text-align:center; background:var(--bg-medium); border-radius:var(--radius-md); }
+.qcx-pending { background:rgba(245,166,35,.12); border:1px solid rgba(245,166,35,.35); color:#f5c26b; padding:10px 14px; border-radius:var(--radius-md); font-size:.85rem; }
+.qcx-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
+.qcx-kpi { background:var(--bg-medium); border:1px solid var(--border-color); border-radius:var(--radius-md); padding:14px 16px; display:flex; flex-direction:column; gap:4px; color:var(--text-secondary); font-size:.8rem; }
+.qcx-kpi-num { font-size:1.9rem; font-weight:800; color:var(--text-primary); line-height:1.1; }
+.qcx-kpi.qcx-good .qcx-kpi-num, .qcx-score.qcx-good b { color:var(--accent-green); }
+.qcx-kpi.qcx-ok .qcx-kpi-num, .qcx-score.qcx-ok b { color:#7ad3a8; }
+.qcx-kpi.qcx-warn .qcx-kpi-num, .qcx-score.qcx-warn b { color:var(--accent-gold); }
+.qcx-kpi.qcx-bad .qcx-kpi-num, .qcx-score.qcx-bad b { color:var(--accent-red); }
+.qcx-cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:14px; }
+.qcx-card { background:var(--bg-medium); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:16px; display:flex; flex-direction:column; gap:10px; }
+.qcx-card header { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+.qcx-card h4 { margin:0; font-size:1.05rem; color:var(--text-primary); }
+.qcx-card header small { color:var(--text-dim); font-size:.75rem; }
+.qcx-score { display:flex; flex-direction:column; align-items:center; min-width:70px; padding:6px 10px; border-radius:12px; background:var(--bg-dark); }
+.qcx-score b { font-size:1.8rem; line-height:1; color:var(--text-primary); }
+.qcx-score small { font-size:.7rem; color:var(--text-secondary); margin-top:2px; }
+.qcx-card-label { font-size:.78rem; color:var(--text-secondary); font-weight:700; }
+.qcx-problems { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:6px; }
+.qcx-problems li { display:flex; justify-content:space-between; gap:8px; background:rgba(241,92,109,.08); border-radius:8px; padding:6px 10px; font-size:.85rem; color:var(--text-primary); }
+.qcx-problems li b { color:var(--accent-red); }
+.qcx-problems li.qcx-none { background:rgba(0,210,106,.08); color:var(--accent-green); }
+.qcx-chips { display:flex; flex-wrap:wrap; gap:6px; }
+.qcx-chips span { font-size:.74rem; padding:4px 9px; border-radius:999px; background:var(--bg-dark); color:var(--text-secondary); }
+.qcx-chips span.bad { background:rgba(241,92,109,.15); color:#ff8b98; }
+.qcx-chips span.warn { background:rgba(245,166,35,.15); color:#f5c26b; }
+.qcx-open { margin-top:auto; background:var(--bg-light); color:var(--text-primary); border:1px solid var(--border-accent); border-radius:10px; padding:8px; cursor:pointer; font-family:inherit; font-weight:700; }
+.qcx-open:hover, .qcx-open.active { background:var(--accent-teal-dim); border-color:var(--accent-teal); }
+.qcx-chatlist { display:flex; flex-direction:column; gap:8px; }
+.qcx-list-title { margin:6px 0 2px; color:var(--text-primary); }
+.qcx-chat { background:var(--bg-medium); border:1px solid var(--border-color); border-right:4px solid var(--text-dim); border-radius:var(--radius-md); }
+.qcx-border-good { border-right-color:var(--accent-green); } .qcx-border-ok { border-right-color:#7ad3a8; }
+.qcx-border-warn { border-right-color:var(--accent-gold); } .qcx-border-bad { border-right-color:var(--accent-red); }
+.qcx-chat summary { display:flex; align-items:center; gap:12px; padding:10px 14px; cursor:pointer; list-style:none; }
+.qcx-chat summary::-webkit-details-marker { display:none; }
+.qcx-chat-score { min-width:42px; text-align:center; font-weight:800; font-size:1.1rem; padding:4px 6px; border-radius:8px; background:var(--bg-dark); color:var(--text-primary); }
+.qcx-chat-score.qcx-good { color:var(--accent-green); } .qcx-chat-score.qcx-ok { color:#7ad3a8; }
+.qcx-chat-score.qcx-warn { color:var(--accent-gold); } .qcx-chat-score.qcx-bad { color:var(--accent-red); }
+.qcx-chat-name { font-weight:700; color:var(--text-primary); }
+.qcx-chat-name small { color:var(--text-dim); font-weight:400; direction:ltr; unicode-bidi:embed; }
+.qcx-chat-meta { margin-right:auto; color:var(--text-secondary); font-size:.78rem; }
+.qcx-chat-body { padding:4px 16px 14px; display:flex; flex-direction:column; gap:10px; color:var(--text-primary); font-size:.88rem; line-height:1.7; }
+.qcx-summary { color:var(--text-secondary); margin:0; }
+.qcx-problem { background:var(--bg-dark); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:4px; }
+.qcx-problem-title { font-weight:800; color:#ff8b98; }
+.qcx-problem-title small { color:var(--text-dim); font-weight:400; }
+.qcx-said span, .qcx-better span { font-weight:700; color:var(--text-secondary); }
+.qcx-why { color:var(--text-secondary); font-size:.82rem; }
+.qcx-better { background:rgba(0,210,106,.08); border-radius:8px; padding:6px 10px; }
+.qcx-better span { color:var(--accent-green); }
+.qcx-questions { margin:0; padding-right:18px; }
+.qcx-next { margin:0; font-weight:700; }
+.qcx-strengths { margin:0; color:#7ad3a8; font-size:.82rem; }
+.qcx-none { color:var(--text-secondary); margin:0; }
+.qcx-badtext { color:var(--accent-red); }
+.qcx-export { display:flex; flex-wrap:wrap; gap:8px; align-items:center; color:var(--text-secondary); font-size:.82rem; padding:10px 0; }
+.qcx-export button { background:var(--bg-light); color:var(--text-primary); border:1px solid var(--border-accent); border-radius:8px; padding:6px 12px; cursor:pointer; font-family:inherit; }
+.qcx-export button:hover { border-color:var(--accent-teal); }
+.qcx-section { background:var(--bg-medium); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:6px 16px; margin-bottom:14px; }
+.qcx-section > summary { cursor:pointer; padding:10px 0; font-weight:800; color:var(--text-primary); font-size:1rem; }
+.qcx-section[open] > summary { border-bottom:1px solid var(--border-color); margin-bottom:10px; }
+
+.qcx, .qcx-section { white-space: normal; }
+
+/* الفويسات المسيئة: أحمر وعريض وفي الأول */
+.audio-abusive-banner { background:rgba(241,92,109,.15); border:1px solid rgba(241,92,109,.5); color:#ff6b7d; font-weight:800; padding:10px 14px; border-radius:10px; margin:8px 0 14px; }
+.audio-abusive-count { color:#ff6b7d; font-weight:800; margin-right:8px; }
+.audio-evidence-card--abusive { border:2px solid var(--accent-red) !important; background:rgba(241,92,109,.07) !important; }
+.audio-evidence-card--abusive h4 { color:#ff6b7d; font-weight:800; }
+.audio-transcript-raw--abusive { color:#ff6b7d !important; font-weight:800 !important; border:1px solid rgba(241,92,109,.45); }
+
+/* ===== تبويبات التقرير — هادية ومنظمة ===== */
+.report-text:has(.rtabs) { background:transparent; border:none; padding:0; }
+.rtabs { display:flex; flex-direction:column; gap:16px; white-space:normal; }
+.rtabs-nav { display:flex; gap:6px; flex-wrap:wrap; background:var(--bg-medium); border:1px solid var(--border-color); border-radius:14px; padding:6px; position:sticky; top:70px; z-index:5; }
+.rtab { flex:1; min-width:120px; background:transparent; border:none; color:var(--text-secondary); font-family:inherit; font-size:.88rem; font-weight:700; padding:10px 12px; border-radius:10px; cursor:pointer; transition:background .15s, color .15s; }
+.rtab:hover { background:var(--bg-light); color:var(--text-primary); }
+.rtab.active { background:var(--accent-teal-dim); color:#fff; }
+.rtab-alert { color:#ff6b7d; margin-right:4px; }
+.rtab.active .rtab-alert { color:#ffd0d6; }
+.rtab-panel { display:flex; flex-direction:column; gap:16px; }
+.rtab-panel[hidden] { display:none; }
+.rtab-card { background:var(--bg-medium); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:20px 24px; }
+.rtab-panel .report-response-metrics, .rtab-panel .report-audio-evidence, .rtab-panel .monthly-scores-panel { margin:0 !important; }
+
+/* الأرقام فوق: كل رقم زرار يفتح الشاتات بتاعته */
+button.qcx-kpi { font-family:inherit; text-align:right; cursor:pointer; transition:border-color .15s, transform .15s; }
+button.qcx-kpi:hover { border-color:var(--accent-teal); transform:translateY(-1px); }
+button.qcx-kpi.active { border-color:var(--accent-teal); box-shadow:0 0 0 1px var(--accent-teal) inset; }
+.qcx-kpi-num em { font-style:normal; font-size:.9rem; color:var(--text-secondary); font-weight:600; margin-right:2px; }
+.qcx-kpi-label { color:var(--text-primary); font-weight:700; font-size:.85rem; }
+.qcx-kpi small { color:var(--text-dim); font-size:.72rem; line-height:1.5; }
+.qcx-list-head { display:flex; justify-content:space-between; align-items:center; gap:10px; padding-top:4px; }
+.qcx-close { background:var(--bg-light); color:var(--text-secondary); border:1px solid var(--border-accent); border-radius:8px; padding:5px 12px; cursor:pointer; font-family:inherit; }
+.qcx-close:hover { color:var(--text-primary); }
+
+/* ===== تبويب سرعة الرد ===== */
+.spd { display:flex; flex-direction:column; gap:14px; white-space:normal; }
+.spd-note { margin:0; color:var(--text-secondary); font-size:.85rem; background:var(--bg-medium); border:1px solid var(--border-color); border-radius:10px; padding:10px 14px; }
+.spd-card { background:var(--bg-medium); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:18px 20px; display:flex; flex-direction:column; gap:16px; }
+.spd-card header { display:flex; align-items:baseline; gap:10px; }
+.spd-card h4 { margin:0; font-size:1.1rem; color:var(--text-primary); }
+.spd-card header small { color:var(--text-dim); }
+.spd-stats { display:grid; grid-template-columns:repeat(3, 1fr); gap:12px; }
+.spd-big { background:var(--bg-dark); border:1px solid var(--border-color); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:4px; }
+.spd-big b { font-size:1.6rem; color:var(--text-primary); }
+.spd-big span { color:var(--text-secondary); font-size:.85rem; }
+.spd-big em { font-style:normal; font-size:.8rem; font-weight:700; }
+.spd-big.spd-good { border-color:rgba(37,211,102,.45); } .spd-big.spd-good b, .spd-big.spd-good em { color:#3ddc84; }
+.spd-big.spd-mid { border-color:rgba(245,180,60,.45); } .spd-big.spd-mid b, .spd-big.spd-mid em { color:#f5b43c; }
+.spd-big.spd-bad { border-color:rgba(241,92,109,.5); } .spd-big.spd-bad b, .spd-big.spd-bad em { color:#ff6b7d; }
+.spd-dist h5, .spd-pending h5 { margin:0 0 8px; font-size:.9rem; color:var(--text-secondary); }
+.spd-bar { display:flex; height:14px; border-radius:7px; overflow:hidden; background:var(--bg-dark); gap:2px; }
+.spd-bar span.spd-good, .spd-legend i.spd-good { background:#25d366; }
+.spd-bar span.spd-mid, .spd-legend i.spd-mid { background:#f5b43c; }
+.spd-bar span.spd-warn, .spd-legend i.spd-warn { background:#f08a3c; }
+.spd-bar span.spd-bad, .spd-legend i.spd-bad { background:#f15c6d; }
+.spd-legend { list-style:none; margin:8px 0 0; padding:0; display:flex; flex-wrap:wrap; gap:6px 18px; font-size:.8rem; color:var(--text-secondary); }
+.spd-legend li { display:flex; align-items:center; gap:6px; }
+.spd-legend i { width:10px; height:10px; border-radius:3px; display:inline-block; }
+.spd-legend b { color:var(--text-primary); margin-right:2px; }
+.spd-pending ul { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:6px; }
+.spd-pending li { display:grid; grid-template-columns:110px 220px 1fr; gap:12px; align-items:center; background:var(--bg-dark); border:1px solid var(--border-color); border-radius:10px; padding:8px 12px; font-size:.85rem; }
+.spd-pending li.late { border-color:rgba(241,92,109,.5); }
+.spd-wait { font-weight:800; color:#f5b43c; }
+.spd-pending li.late .spd-wait { color:#ff6b7d; }
+.spd-who small { color:var(--text-dim); }
+.spd-last { color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.spd-ok { color:#3ddc84; font-weight:700; }
+@media (max-width: 800px) { .spd-stats { grid-template-columns:1fr; } .spd-pending li { grid-template-columns:1fr; } }
+
+.spd-pending + .spd-pending { margin-top:14px; }
+.spd-pending h5 small { color:var(--text-dim); font-weight:500; }
+.spd-unseen h5 { color:#ff6b7d; }
+.spd-pending li.unseen { border-color:rgba(241,92,109,.55); background:rgba(241,92,109,.06); }
+.spd-pending li.unseen .spd-who b { color:#fff; font-weight:800; }
+.spd-count { color:#ff6b7d; font-weight:800; margin-left:4px; }
+
+/* ===== الديلز اللي قربت تتقفل ===== */
+.deals { background:var(--bg-medium); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:18px 20px; display:flex; flex-direction:column; gap:14px; margin:4px 0 16px; }
+.deals h4 { margin:0; font-size:1.05rem; color:var(--text-primary); }
+.deals h4 small { color:var(--text-dim); font-weight:500; font-size:.8rem; }
+.deal-summary { display:grid; grid-template-columns:repeat(5, 1fr); gap:10px; }
+.deal-total, .deal-pkg { background:var(--bg-dark); border:1px solid var(--border-color); border-radius:12px; padding:12px 14px; display:flex; flex-direction:column; gap:3px; }
+.deal-total b, .deal-pkg b { font-size:1.6rem; color:var(--text-primary); }
+.deal-total span, .deal-pkg small { color:var(--text-secondary); font-size:.82rem; }
+.deal-total em { font-style:normal; color:#ff9f5a; font-weight:700; font-size:.82rem; }
+.deal-value b { color:#3ddc84; }
+.deal-pkg-name { font-weight:800; font-size:.95rem; }
+.deal-pkg--launch { border-color:rgba(83,166,255,.5); } .deal-pkg--launch .deal-pkg-name { color:#6cb4ff; }
+.deal-pkg--excellence { border-color:rgba(176,124,255,.5); } .deal-pkg--excellence .deal-pkg-name { color:#c39bff; }
+.deal-pkg--integrated { border-color:rgba(245,180,60,.55); } .deal-pkg--integrated .deal-pkg-name { color:#f5b43c; }
+.deal-table-wrap { overflow-x:auto; }
+.deal-table { width:100%; border-collapse:collapse; font-size:.86rem; }
+.deal-table th { text-align:right; color:var(--text-dim); font-weight:600; padding:8px 10px; border-bottom:1px solid var(--border-color); white-space:nowrap; }
+.deal-table td { padding:10px; border-bottom:1px solid var(--border-color); color:var(--text-secondary); vertical-align:middle; }
+.deal-table td b { color:var(--text-primary); }
+.deal-table td small { display:block; color:var(--text-dim); font-size:.75rem; }
+.deal-badge { display:inline-block; padding:4px 12px; border-radius:999px; font-weight:800; font-size:.85rem; background:var(--bg-light); color:var(--text-secondary); white-space:nowrap; }
+.deal-badge--launch { background:rgba(83,166,255,.15); color:#6cb4ff; border:1px solid rgba(83,166,255,.5); }
+.deal-badge--excellence { background:rgba(176,124,255,.15); color:#c39bff; border:1px solid rgba(176,124,255,.5); }
+.deal-badge--integrated { background:rgba(245,180,60,.15); color:#f5b43c; border:1px solid rgba(245,180,60,.55); }
+.deal-temp { white-space:nowrap; font-weight:700; }
+.deal-temp.hot { color:#ff9f5a; } .deal-temp.warm { color:#f5b43c; }
+.deal-wrong { color:#ff6b7d; font-weight:700; }
+.deal-next { max-width:280px; }
+@media (max-width: 900px) { .deal-summary { grid-template-columns:repeat(2, 1fr); } }
+
+/* ===== الكلام المسيء المكتوب ===== */
+.abuse-box { background:rgba(241,92,109,.08); border:2px solid var(--accent-red, #f15c6d); border-radius:var(--radius-lg); padding:16px 20px; white-space:normal; }
+.abuse-box h4 { margin:0 0 12px; color:#ff6b7d; font-weight:800; font-size:1.05rem; }
+.abuse-box ul { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
+.abuse-box li { background:var(--bg-dark); border:1px solid rgba(241,92,109,.4); border-radius:10px; padding:10px 14px; }
+.abuse-box li.from-sales { border-color:#f15c6d; }
+.abuse-meta { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:.8rem; color:var(--text-dim); margin-bottom:6px; }
+.abuse-who { color:var(--text-primary); font-weight:700; }
+.abuse-tag { color:#ff6b7d; font-weight:700; }
+.abuse-text { margin:0; color:#ff6b7d; font-weight:800; font-size:1rem; line-height:1.7; }
+
+.rtab-card .report-ordered-list { list-style:none; padding-right:4px; }
+
+/* ===== تتبع الصفقات ===== */
+.deal-note { margin:0; color:#f5b43c; font-size:.85rem; }
+.deal-status-cards { display:grid; grid-template-columns:repeat(6, 1fr); gap:10px; }
+.deal-status { font-family:inherit; text-align:right; background:var(--bg-dark); border:1px solid var(--border-color); border-radius:12px; padding:12px; display:flex; flex-direction:column; gap:4px; cursor:pointer; color:var(--text-primary); transition:transform .15s, border-color .15s; }
+.deal-status:hover:not([disabled]) { transform:translateY(-1px); }
+.deal-status[disabled] { opacity:.45; cursor:default; }
+.deal-status span { font-weight:800; font-size:.85rem; }
+.deal-status b { font-size:1.7rem; }
+.deal-status small { color:var(--text-dim); font-size:.72rem; line-height:1.5; }
+.deal-status--good { border-color:rgba(37,211,102,.55); } .deal-status--good b, .deal-status--good span { color:#3ddc84; }
+.deal-status--mid { border-color:rgba(245,180,60,.55); } .deal-status--mid b, .deal-status--mid span { color:#f5b43c; }
+.deal-status--info { border-color:rgba(83,166,255,.5); } .deal-status--info b, .deal-status--info span { color:#6cb4ff; }
+.deal-status--warn { border-color:rgba(240,138,60,.55); } .deal-status--warn b, .deal-status--warn span { color:#f08a3c; }
+.deal-status--bad { border-color:rgba(241,92,109,.55); } .deal-status--bad b, .deal-status--bad span { color:#ff6b7d; }
+.deal-status--dim b, .deal-status--dim span { color:var(--text-secondary); }
+.deal-value-line { margin:0; color:var(--text-secondary); font-size:.9rem; }
+.deal-value-line b { color:#3ddc84; font-size:1.05rem; }
+.deal-group { border:1px solid var(--border-color); border-radius:12px; background:var(--bg-dark); }
+.deal-group > summary { cursor:pointer; padding:12px 16px; font-weight:800; color:var(--text-primary); list-style:none; }
+.deal-group > summary::-webkit-details-marker { display:none; }
+.deal-group > summary::before { content:'◂ '; color:var(--text-dim); }
+.deal-group[open] > summary::before { content:'▾ '; }
+.deal-group--good > summary { color:#3ddc84; } .deal-group--mid > summary { color:#f5b43c; } .deal-group--info > summary { color:#6cb4ff; }
+.deal-group--warn > summary { color:#f08a3c; } .deal-group--bad > summary { color:#ff6b7d; }
+.deal-row { border-top:1px solid var(--border-color); padding:12px 16px; display:flex; flex-direction:column; gap:6px; }
+.deal-row-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; }
+.deal-student b { color:var(--text-primary); font-size:.95rem; }
+.deal-student small { color:var(--text-dim); }
+.deal-prob { font-weight:800; color:var(--text-primary); background:var(--bg-light); border-radius:999px; padding:2px 10px; font-size:.8rem; }
+.deal-meta { color:var(--text-dim); font-size:.8rem; margin-right:auto; }
+.deal-evidence { margin:0; color:var(--text-primary); background:var(--bg-medium); border-right:3px solid var(--accent-teal); border-radius:6px; padding:6px 10px; font-size:.9rem; }
+.deal-reason { margin:0; color:var(--text-secondary); font-size:.85rem; }
+.deal-history { margin:0; color:#f5b43c; font-size:.85rem; }
+.deal-foot { display:flex; flex-wrap:wrap; gap:6px 18px; font-size:.82rem; color:var(--text-secondary); }
+.deal-blocker { color:#f08a3c; }
+@media (max-width: 1100px) { .deal-status-cards { grid-template-columns:repeat(3, 1fr); } }
+@media (max-width: 700px) { .deal-status-cards { grid-template-columns:repeat(2, 1fr); } }
+
+/* ===== سلوك محتاج انتباه ===== */
+.conduct-box { background:rgba(245,180,60,.07); border:2px solid rgba(245,180,60,.6); border-radius:var(--radius-lg); padding:16px 20px; white-space:normal; }
+.conduct-box h4 { margin:0 0 12px; color:#f5b43c; font-weight:800; font-size:1.05rem; }
+.conduct-box h4 small { color:var(--text-dim); font-weight:500; font-size:.8rem; }
+.conduct-box ul { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
+.conduct-box li { background:var(--bg-dark); border:1px solid var(--border-color); border-right:4px solid #f5b43c; border-radius:10px; padding:10px 14px; }
+.conduct-box li.conduct-high { border-right-color:#f15c6d; }
+.conduct-box li.conduct-low { border-right-color:var(--text-dim); }
+.conduct-type { color:var(--text-primary); font-weight:800; }
+.conduct-sev { font-weight:700; color:#f5b43c; }
+.conduct-high .conduct-sev { color:#ff6b7d; }
+.conduct-low .conduct-sev { color:var(--text-dim); }
+.conduct-quote { margin:4px 0; color:var(--text-primary); font-weight:700; line-height:1.7; }
+.conduct-why { margin:0; color:var(--text-secondary); font-size:.85rem; }
+.rtab-alert--warn { color:#f5b43c; }
+
+/* ===== رأي المدقق ===== */
+.aud { display:flex; flex-direction:column; gap:14px; white-space:normal; }
+.aud-summary, .aud-rep { background:var(--bg-medium); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:18px 22px; }
+.aud-summary h4, .aud-rep h4 { margin:0; font-size:1.05rem; color:var(--text-primary); }
+.aud-summary ul { margin:10px 0 0; padding:0 18px 0 0; display:flex; flex-direction:column; gap:8px; color:var(--text-secondary); font-size:.95rem; line-height:1.7; }
+.aud-summary b { color:var(--text-primary); }
+.aud-bad { color:#ff6b7d; font-weight:700; } .aud-warn { color:#f5b43c; font-weight:700; } .aud-good { color:#3ddc84; font-weight:700; }
+.aud-rep header { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:6px; }
+.aud-rep header small { color:var(--text-dim); }
+.aud-sec { margin-top:14px; }
+.aud-sec h5 { margin:0 0 8px; font-size:.9rem; color:var(--text-secondary); }
+.aud-plain { margin:0; padding:0 18px 0 0; color:var(--text-primary); font-size:.9rem; line-height:1.8; }
+.aud-problems { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
+.aud-problems > li { background:var(--bg-dark); border:1px solid var(--border-color); border-radius:10px; padding:10px 14px; }
+.aud-problem { display:flex; justify-content:space-between; gap:10px; }
+.aud-problem b { color:var(--text-primary); }
+.aud-problem span { color:#ff6b7d; font-weight:800; }
+.aud-quote { margin:6px 0 0; color:var(--text-secondary); font-size:.88rem; line-height:1.7; }
+.aud-better { margin:4px 0 0; color:#3ddc84; font-size:.88rem; line-height:1.7; }

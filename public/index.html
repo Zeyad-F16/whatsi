@@ -835,6 +835,7 @@
                 <button class="period-btn" id="report-yesterday-btn" onclick="setPeriodAndGenerate('yesterday')">تقرير أمس</button>
                 <button class="period-btn" id="report-last48-btn" onclick="setPeriodAndGenerate('last48h')">تقرير آخر 48 ساعة</button>
                 <button class="period-btn" id="report-last7days-btn" onclick="setPeriodAndGenerate('last7days')">تقرير آخر 7 أيام</button>
+                <button class="period-btn" id="report-month-btn" onclick="setPeriodAndGenerate('thisMonth')">تقرير الشهر</button>
               </div>
             </div>
           </div>
@@ -848,10 +849,6 @@
             <button class="toolbar-btn" onclick="testGeminiConnection()" title="فحص اتصال Gemini">
               <span class="tb-icon">⚡</span>
               <span>فحص اتصال Gemini</span>
-            </button>
-            <button class="toolbar-btn" onclick="openSettingsModal()" title="أرقام الفريق المستبعدة">
-              <span class="tb-icon">🛡️</span>
-              <span>أرقام الفريق المستبعدة</span>
             </button>
             <button class="toolbar-btn" onclick="refreshLiveData()" title="تحديث الإحصائيات الفورية">
               <span class="tb-icon">🔄</span>
@@ -887,8 +884,6 @@
             <!-- Output State -->
             <div class="report-output hidden" id="report-output">
               <div class="report-actions" style="margin-bottom: 16px;">
-                <button class="action-btn copy-btn" onclick="copyReport()">📋 نسخ التقرير</button>
-                <button class="action-btn print-btn" onclick="printReport()">🖨️ طباعة / PDF</button>
                 <button class="action-btn export-btn" onclick="exportCsvLeads()">📊 تصدير Excel للعملاء</button>
                 <button class="action-btn refresh-btn" onclick="generateReport()">🔄 إعادة التحليل</button>
               </div>
@@ -919,6 +914,48 @@
                   </thead>
                   <tbody id="monthly-scores-body">
                     <tr><td colspan="7" class="scores-empty">لا توجد تقييمات محفوظة لهذا الشهر بعد.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <!-- Unanswered Questions Panel -->
+            <section class="monthly-scores-panel" id="unanswered-panel" style="margin-top: 24px;">
+              <div class="monthly-scores-heading">
+                <div>
+                  <h2>أسئلة الطلاب اللي ملهاش إجابة</h2>
+                  <p>أسئلة سألها الطلاب أو أولياء الأمور والسيلز مجاوبش عليها صح، أو إجابتها مش موجودة في الـ Playbook. تتحدث تلقائيًا مع تقييم كل شات.</p>
+                </div>
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                  <select id="unanswered-days" onchange="loadUnansweredQuestions()">
+                    <option value="1">آخر يوم</option>
+                    <option value="yesterday">امبارح</option>
+                    <option value="7" selected>آخر 7 أيام</option>
+                    <option value="month">الشهر ده</option>
+                    <option value="30">آخر 30 يوم</option>
+                  </select>
+                  <label style="display:flex; gap:6px; align-items:center; font-size:.8rem; color:var(--text-secondary);">
+                    <input type="checkbox" id="unanswered-missing" onchange="loadUnansweredQuestions()" />
+                    مش موجودة في الـ Playbook فقط
+                  </label>
+                </div>
+              </div>
+              <p id="unanswered-count" style="color:var(--text-dim); font-size:.8rem; margin-bottom:10px;"></p>
+              <div class="monthly-scores-table-wrap">
+                <table class="monthly-scores-table">
+                  <thead>
+                    <tr>
+                      <th>السيلز</th>
+                      <th>الطالب</th>
+                      <th>التوقيت</th>
+                      <th>السؤال</th>
+                      <th>اللي حصل</th>
+                      <th>رد السيلز</th>
+                      <th>في الـ Playbook؟</th>
+                    </tr>
+                  </thead>
+                  <tbody id="unanswered-body">
+                    <tr><td colspan="7" class="scores-empty">لا توجد أسئلة بدون إجابة حتى الآن.</td></tr>
                   </tbody>
                 </table>
               </div>

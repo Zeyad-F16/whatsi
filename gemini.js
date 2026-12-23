@@ -1,25 +1,71 @@
 /**
  * gemini.js
  * طبقة التواصل مع Gemini API.
- * مسؤولة عن إرسال المحادثات وتلقي التقارير المفصلة.
+ *
+ * - المرجع الحاكم للتقييم: sales-playbook.js (نظام المنحة الممولة بالكامل).
+ * - موجّه موديلات (router): يبدأ بأرخص موديل، ويتحوّل تلقائيًا للموديل التالي عند الضغط (429/503/timeout)
+ *   مع "قاطع دائرة" يريح الموديل المتعطل فترة قصيرة، فلا يتوقف الشغل ولا ندفع محاولات ضائعة.
+ * - المرجع والتعليمات الثابتة تُرسل في systemInstruction (بادئة ثابتة) ليستفيد Gemini من
+ *   التخزين المؤقت الضمني، فتنخفض تكلفة الإدخال المتكرر.
+ * - التفكير (thinking) مضبوط صراحة لكل مهمة لأنه يُحاسب كتوكنز إخراج.
  */
 
 const { GoogleGenAI } = require('@google/genai');
+const {
+  PLAYBOOK_TEXT, PLAYBOOK_VERSION, SCORE_AXES, POLICY_VIOLATIONS,
+  LEAD_TYPES, LEAD_PRIORITIES, DECISION_MAKERS, PACKAGE_KEYS, humanizeViolationCodes
+} = require('./sales-playbook');
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
-// استخدام نموذج Flash-Lite منخفض التكلفة كافتراضي، مع نماذج احتياطية لتفادي أخطاء 503 والضغط العالي
-const GEMINI_MODEL = 'gemini-3.1-flash-lite';
-const CANDIDATE_MODELS = [
-  'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash'
-];
-const PRICE_PER_MILLION = { textInput: 0.25, audioInput: 0.50, cachedTextInput: 0.025, cachedAudioInput: 0.05, output: 1.50 };
-let usageRecorder = null;
+// ─────────────────────────────── إعداد الموديلات ───────────────────────────────
+// الترتيب = الأولوية. الأرخص أولًا، والأقوى كآخر احتياطي. يمكن تغييره من .env بدون تعديل الكود.
+function modelList(envName, fallback) {
+  const raw = process.env[envName] || process.env.GEMINI_MODELS || fallback;
+  return raw.split(',').map(s => s.trim()).filter(Boolean);
+}
+// gemini-2.5-* و gemini-2.0-* أُوقفت لهذا المفتاح (404)، لذلك السلسلة كلها من الجيل الحالي:
+// 3.1 Flash-Lite (الأرخص) ← 3.5 Flash-Lite ← 3.6 Flash (الأقوى والأغلى؛ ملاذ أخير فقط).
+const DEFAULT_MODELS = 'gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.6-flash';
+const TASK_MODELS = {
+  report: modelList('GEMINI_REPORT_MODELS', DEFAULT_MODELS),
+  delta: modelList('GEMINI_DELTA_MODELS', DEFAULT_MODELS),
+  chat_qc: modelList('GEMINI_QC_MODELS', DEFAULT_MODELS),
+  audio: modelList('GEMINI_AUDIO_MODELS', DEFAULT_MODELS),
+  test: modelList('GEMINI_TEST_MODELS', DEFAULT_MODELS)
+};
 
+// مهلة كل طلب (ميلي ثانية). بدونها طلب معلّق كان يقفل توليد التقرير للأبد.
+const TIMEOUTS = {
+  report: Number(process.env.GEMINI_REPORT_TIMEOUT_MS) || 240000,
+  delta: 120000,
+  chat_qc: 90000,
+  audio: 120000,
+  test: 20000
+};
+
+// أسعار تقديرية لكل مليون توكن (USD). عدّلها من GEMINI_PRICES (JSON) لو تغيرت أسعار Google.
+const DEFAULT_PRICES = {
+  'gemini-3.1-flash-lite': { textInput: 0.25, audioInput: 0.50, output: 1.50 },
+  'gemini-3.5-flash-lite': { textInput: 0.30, audioInput: 0.30, output: 2.50 },
+  'gemini-3.6-flash': { textInput: 1.50, audioInput: 1.50, output: 7.50 },
+  'gemini-3.5-flash': { textInput: 1.50, audioInput: 1.50, output: 9.00 },
+  'gemini-2.5-flash-lite': { textInput: 0.10, audioInput: 0.30, output: 0.40 },
+  'gemini-2.5-flash': { textInput: 0.30, audioInput: 1.00, output: 2.50 },
+  'gemini-2.0-flash': { textInput: 0.10, audioInput: 0.70, output: 0.40 }
+};
+let PRICES = DEFAULT_PRICES;
+try { if (process.env.GEMINI_PRICES) PRICES = { ...DEFAULT_PRICES, ...JSON.parse(process.env.GEMINI_PRICES) }; }
+catch { console.warn('[Gemini] GEMINI_PRICES is not valid JSON; using defaults.'); }
+
+function priceFor(model) {
+  const key = Object.keys(PRICES).sort((a, b) => b.length - a.length).find(name => String(model).startsWith(name));
+  const price = PRICES[key] || PRICES['gemini-3.1-flash-lite'];
+  return { ...price, cachedTextInput: price.textInput * 0.1, cachedAudioInput: price.audioInput * 0.1 };
+}
+
+let usageRecorder = null;
 function setUsageRecorder(recorder) { usageRecorder = recorder; }
 
 function errorCode(error) {
@@ -40,9 +86,10 @@ async function recordUsage(response, { callType, model, accountId = null, status
   const inputTextTokens = inputTokens === null ? null : Math.max(0, inputTokens - inputAudioTokens);
   const nonCachedTextTokens = Math.max(0, (inputTextTokens || 0) - cachedInputTokens);
   const billableOutput = (outputTokens || 0) + (thinkingTokens || 0);
+  const price = priceFor(model);
   const estimatedCostUsd = inputTokens === null && outputTokens === null ? null :
-    (nonCachedTextTokens * PRICE_PER_MILLION.textInput + inputAudioTokens * PRICE_PER_MILLION.audioInput +
-      cachedInputTokens * PRICE_PER_MILLION.cachedTextInput + billableOutput * PRICE_PER_MILLION.output) / 1_000_000;
+    (nonCachedTextTokens * price.textInput + inputAudioTokens * price.audioInput +
+      cachedInputTokens * price.cachedTextInput + billableOutput * price.output) / 1_000_000;
   try {
     await usageRecorder({ callType, accountId, model, status, inputTokens, inputTextTokens, inputAudioTokens,
       cachedInputTokens, outputTokens, thinkingTokens, estimatedCostUsd, errorCode: error ? errorCode(error) : null });
@@ -51,438 +98,562 @@ async function recordUsage(response, { callType, model, accountId = null, status
   }
 }
 
-// Prompt-based assessment criteria distilled from Khatwa's sales playbook.
-const SALES_PLAYBOOK_RUBRIC = `
-## المرجع الحاكم: منهج استشارة الطالب والتسجيل (Khatwa SalesPlaybook)
-قيّم السلوك وفق المرحلة الظاهرة في المحادثة، لا وفق الإغلاق وحده:
-1. فهم نوع العميل ومرحلة رحلته قبل البيع: طالب جديد يستكشف، لديه معلومات سابقة متضاربة، أو مر بتجربة سيئة وفقد الثقة.
-2. الاستماع وبناء علاقة وثقة وراحة واحترام الطالب كشخص؛ تجنب تحويل الحوار إلى استجواب أو افتراض فهم احتياجه.
-3. اكتشاف الخلفية والدافع والأهداف والتخصص والاهتمامات والتوقيت والخطة الزمنية، والمخاوف والاعتراضات مبكرًا. افهم ما يعرفه الطالب فعلًا قبل الشرح.
-4. تحديد صاحب القرار ودور ولي الأمر/المؤثرين عند الحاجة.
-5. تصحيح المعلومات غير الدقيقة باحترام ووضوح وأدلة واقعية. لا تسخر من آراء الطالب ولا تنتقد المكاتب الأخرى ولا تجادل لإثبات خطأ العميل.
-6. مطابقة الشرح والترشيح مع احتياجات الطالب؛ لا تفرض تخصصًا ولا تبدأ بعرض الجامعات أو الأسعار أو الإقناع قبل بناء الثقة وفهم الاحتياج.
-7. معالجة الاعتراضات بإنصات وتفهم ومعلومات محددة وصادقة. تجنب الوعود غير الواقعية والضغط للإغلاق.
-8. إنهاء الحوار بخطوة تالية واضحة ومناسبة لدرجة جاهزية الطالب، مع متابعة متفق عليها عند الحاجة.
+// ─────────────────────────────── موجّه الموديلات ───────────────────────────────
+const cooldownUntil = new Map(); // model -> timestamp
+let availableModels = null;      // Set of model ids that exist for this API key
+let availableModelsAt = 0;
+const MODEL_LIST_TTL_MS = 6 * 60 * 60 * 1000;
 
-الأوزان من 100: فهم المرحلة والاحتياج (20)، الاستماع وبناء الثقة (20)، اكتشاف الدوافع والمخاوف وصاحب القرار (15)، ملاءمة ودقة المعلومات والتوصية (20)، معالجة الاعتراضات والأمانة وعدم الضغط (15)، الخطوة التالية والمتابعة (10). قيّم المحور فقط بقدر ما تسمح به الأدلة؛ اكتب «غير قابل للتقييم» للمحور الذي لا يظهر بالعينة ولا تخصم عليه. أظهر النقاط وأدلة مقتبسة، ولا تختلق حقائق عن الجامعات أو الأسعار أو التسجيل. هذا توجيه للموديل وقت التقييم وليس تدريبًا دائمًا أو fine-tuning.
-`;
+/** يجلب قائمة الموديلات المتاحة مرة كل 6 ساعات، حتى لا نهدر طلبًا على اسم موديل غير موجود. */
+async function refreshAvailableModels() {
+  if (availableModels && Date.now() - availableModelsAt < MODEL_LIST_TTL_MS) return availableModels;
+  try {
+    const names = new Set();
+    const pager = await ai.models.list({ config: { pageSize: 200 } });
+    for await (const m of pager) {
+      if (m && m.name) names.add(String(m.name).replace(/^models\//, ''));
+    }
+    if (names.size) { availableModels = names; availableModelsAt = Date.now(); }
+  } catch (err) {
+    console.warn('[Gemini] Could not list models (will use configured names as-is):', err.message);
+    availableModelsAt = Date.now() - MODEL_LIST_TTL_MS + 5 * 60 * 1000; // retry listing after 5 minutes
+  }
+  return availableModels;
+}
+
+/** يحوّل الاسم المكتوب لاسم موجود فعلًا (مثلا يضيف -preview لو لزم). */
+function resolveModelName(name) {
+  if (!availableModels) return name;
+  if (availableModels.has(name)) return name;
+  for (const suffix of ['-preview', '-latest', '-001']) if (availableModels.has(name + suffix)) return name + suffix;
+  const prefixed = [...availableModels].filter(m => m.startsWith(name + '-')).sort();
+  return prefixed.length ? prefixed[prefixed.length - 1] : null;
+}
+
+async function modelsForTask(task) {
+  await refreshAvailableModels();
+  const resolved = [];
+  for (const name of TASK_MODELS[task] || TASK_MODELS.report) {
+    const real = resolveModelName(name);
+    if (real && !resolved.includes(real)) resolved.push(real);
+  }
+  if (!resolved.length) resolved.push(...(TASK_MODELS[task] || TASK_MODELS.report));
+  // الموديلات المتاحة الآن أولًا، والمرتاحة (cooldown) في آخر القائمة كملاذ أخير بدل التوقف التام.
+  const now = Date.now();
+  const ready = resolved.filter(m => (cooldownUntil.get(m) || 0) <= now);
+  const cooling = resolved.filter(m => (cooldownUntil.get(m) || 0) > now)
+    .sort((a, b) => cooldownUntil.get(a) - cooldownUntil.get(b));
+  return [...ready, ...cooling];
+}
+
+function classifyError(err) {
+  const status = Number(err && (err.status || err.code));
+  const msg = String(err && err.message || '');
+  if (err && (err.name === 'AbortError' || /timed? ?out|ETIMEDOUT|ECONNRESET|socket hang up|fetch failed/i.test(msg))) return 'transient';
+  if (status === 429 || /RESOURCE_EXHAUSTED|\b429\b/.test(msg)) return 'quota';
+  if (status === 503 || status === 500 || status === 502 || status === 504 || /UNAVAILABLE|INTERNAL|overloaded|high demand|\b50[0-4]\b/i.test(msg)) return 'transient';
+  if (status === 404 || /NOT_FOUND|is not found|not supported for generateContent/i.test(msg)) return 'missing_model';
+  if (/thinking/i.test(msg) && (status === 400 || /INVALID_ARGUMENT/.test(msg))) return 'bad_thinking';
+  if (status === 401 || status === 403 || /API key|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) return 'auth';
+  if (status === 400 || /INVALID_ARGUMENT/.test(msg)) return 'bad_request';
+  return 'invalid_output';
+}
+
+/** إعداد التفكير لكل عائلة موديل. التفكير يُحاسب كإخراج، فنضبطه على أقل قدر يكفي المهمة. */
+function thinkingFor(model, level) {
+  if (/^gemini-3/.test(model)) return { thinkingLevel: level === 'report' ? 'LOW' : 'MINIMAL' };
+  if (/^gemini-2\.5-flash-lite/.test(model)) return { thinkingBudget: 0 };
+  if (/^gemini-2\.5-flash/.test(model)) return { thinkingBudget: level === 'report' ? 1024 : 0 };
+  return null;
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
- * تحليل محادثات يوم كامل وإصدار تقرير شامل.
- * @param {string} formattedChats - النص المنسق للمحادثات النصية
- * @param {object} stats          - إحصائيات أساسية
- * @param {string} reportDate     - تاريخ التقرير
- * @param {string} audioSummary   - ملخص الرسائل الصوتية المحلّلة (اختياري)
+ * ينفّذ طلبًا على أفضل موديل متاح مع تحويل تلقائي عند الفشل.
+ * parse(response) يجب أن يرمي خطأ لو الإخراج غير صالح، فيُجرَّب الموديل التالي.
  */
-async function analyzeDailyChats(formattedChats, stats, reportDate, audioSummary = null, accountId = null, period = 'today') {
-  const today = reportDate || new Date().toLocaleDateString('ar-EG', {
-    weekday: 'long',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric'
-  });
-
-  const prompt = `
-أنت خبير في تقييم جودة أداء فرق المبيعات (Senior Sales Quality Auditor) ذو خبرة 20 عاماً في مجال السيلز في السوق المصري والعربي.
-
-## مهمتك:
-ستحلل سجل محادثات واتساب خلال الفترة المحددة (${today}).
-
-## إحصائيات الفترة المحددة:
-- عدد ممثلي المبيعات النشطين: ${stats.accounts || 0}
-- إجمالي المحادثات المختلفة مع العملاء: ${stats.chats || 0}
-- إجمالي الرسائل المرسلة والمستقبلة: ${stats.total_messages || stats.messages || 0}
-- الرسائل الصادرة من السيلز: ${stats.sales_messages || 0}
-- الرسائل الواردة من العملاء: ${stats.customer_messages || 0}
-الأعداد أعلاه محسوبة مباشرة من قاعدة البيانات بعد تطبيق فلتر السيلز والتاريخ المختارين. اعرضها كما هي دون إعادة تقديرها أو استبدالها بعدّ محتوى التقرير.
-- ليدات جديدة محسوبة من سجل الاتصال: ${stats.leadCount || 0}
-- فولو أب محسوب من سجل الاتصال: ${stats.followupCount || 0}
-- توزيع الشاتات والرسائل لكل حساب (محسوب من قاعدة البيانات): ${JSON.stringify(stats.perAccount || {})}
-- إحصائيات المتابعة الدقيقة المحسوبة من الرسائل النصية والصوتية في قاعدة البيانات: ${JSON.stringify(stats.responseMetrics || {})}
-- كفاية الأدلة لكل حساب وحدودها: ${JSON.stringify(stats.evidenceByAccount || {})}
-- الفترة: ${period === 'last7days' ? 'آخر 7 أيام متحركة' : period === 'last48h' ? 'آخر 48 ساعة متحركة' : period === 'yesterday' ? 'أمس من منتصف الليل حتى نهايته' : 'اليوم من منتصف الليل حتى الآن'}
-
-أرقام المتابعة حقائق محسوبة برمجيًا وليست رأيًا: لا تعِد حسابها من نص المحادثات. «أول رد» يعني أول رد مرصود على دور عميل بدأ في الفترة، ولا يعني أول تواصل على الإطلاق. انتظار الرد الحالي مرصود من الفترة المتاحة؛ إذا كانت بدايته قبل نافذة الرصد فاعرض المدة كحد أدنى (≥).
-
-## مؤشرات محسوبة محليًا للرسائل النصية فقط (JSON):
-${JSON.stringify(stats.textActivityByAccount || {}, null, 2)}
-هذه المؤشرات محسوبة من الطوابع الزمنية محليًا وليست تقديرات. وضّح أنها للرسائل النصية فقط؛ لا تنسبها إلى الصوت ولا تجمعها مع أعداد قاعدة البيانات مرة أخرى.
-
-## المحادثات الكاملة:
-${formattedChats}
-
-${audioSummary ? `## الرسائل الصوتية المسجّلة وتفريغها:\n${audioSummary}\n` : ''}
-
-${SALES_PLAYBOOK_RUBRIC}
-
-## التعليمات:
-اكتب تقريرًا إداريًا عربيًا شاملًا على غرار تقرير تدقيق مبيعات منظم: مقدمة تحدد ممثل المبيعات والحساب والفترة من البيانات المتاحة، ثم الأقسام الأربعة أدناه بالترتيب، ثم خلاصة موجزة للإدارة. لا تخترع اسم مؤسسة أو موظف أو تاريخ أو معلومة غير موجودة. لا تختصره إلى ملخص تنفيذي.
-
-## فصل الحقائق عن الرأي وكفاية الدليل:
-- الأعداد والأوقات وإحصائيات المتابعة حقائق محسوبة من قاعدة البيانات؛ اعرضها كما هي ولا تنسبها إلى Gemini ولا تحسبها مرة أخرى.
-- تقييم السلوك والأسلوب استنتاج تحليلي، وليس حقيقة مؤكدة. اربط كل استنتاج برقم الطالب/معرّف الشات، والوقت، واقتباس قصير حرفي.
-- الحد الأدنى لدرجة يومية قابلة للاعتماد هو 3 محادثات و10 رسائل سيلز و5 رسائل عملاء للحساب. إذا كانت حالة الحساب في evidenceByAccount هي insufficient أو لم تتحقق الحدود، اكتب «دليل غير كافٍ» ولا تعرض درجات رقمية للحساب أو درجات محاور واثقة. dailyScores يعيد overallScore=0 كقيمة شكلية بالمخطط مع evidenceStatus="insufficient"؛ التطبيق لن يعرضها كدرجة ولن يحفظها.
-- حتى مع كفاية عينة الحساب، المحادثة القصيرة (أقل من 4 رسائل أو أحادية الطرف) لا تكفي لتقييم سلوكها؛ صرّح بـ«دليل غير كافٍ لتقييم هذه المحادثة» ولا تعمم منها صفة على السيلز.
-
-## قاعدة إلزامية للاستدلال وربط كل ملاحظة بصاحبها:
-- كل وصف أو استنتاج عن سلوك السيلز (مثل التأخر، ضعف الاستماع، الضغط، الإهمال، المتابعة الجيدة، أو دقة الشرح) يجب أن يذكر رقم واتساب الطالب كما ورد في عنوان المحادثة، ثم يورد اقتباسًا حرفيًا قصيرًا من الرسائل وتوقيته.
-- افصل بوضوح بين «الواقعة»: ما قاله أو فعله السيلز حرفيًا، و«الاستنتاج»: ما قد يدل عليه ذلك السلوك، و«الأثر المحتمل»: أثره الممكن على الطالب. لا تعرض الاستنتاج كحقيقة مؤكدة.
-- عند عدم توفر رقم الهاتف، اذكر «رقم واتساب غير متاح» واربط الدليل بمعرّف الشات البديل المذكور في العنوان؛ لا تخترع رقمًا أو تنسب اقتباسًا لشخص آخر.
-- لا تستنتج صفة دائمة أو نية من كلمة منفردة مثل «أيوة» أو «تمام»؛ اقرأ الرسالة في سياق الحوار، واشرح حدود الاستدلال.
-- لا تعرض أرقام الطلاب في المقدمة أو مؤشرات النشاط أو جداول الإحصاءات؛ اذكرها فقط داخل التقرير بجوار السلوك أو الاقتباس الذي تخصه.
-- لا تستنتج نية سلبية من كثرة الرسائل الصوتية أو من وقت الإرسال وحده، ولا تصف الموظف بالكسل أو الإهمال أو الاستهتار. لا تصف صفقة بأنها خاسرة أو مغلقة دون دليل صريح في السجل.
-- لا تخترع أسعارًا أو نسبًا أو شروط قبول أو ردًا بديلًا يحتوي معلومات غير موجودة. اجعل صياغة الرد البديل عامة أو ضع موضع المعلومة المطلوب التحقق منها بين أقواس.
-- إذا لم يتوفر تفريغ صوت، اذكر أن محتوى الصوت غير متاح ولا تحكم على محتواه أو سبب إرساله. لا تساوِ بين الاعتراض والسلوك الخاطئ تلقائيًا.
-- عند وجود تصنيف محتوى صوتي في بيانات التسجيل، استخدمه كإشارة للمراجعة فقط؛ لا تصف التسجيل بأنه مسيء إلا إذا كان التفريغ يدعم ذلك بوضوح باقتباس وتوقيت. الانزعاج أو الاختلاف وحده ليس إساءة، واذكر «غير محسوم» عندما لا يكفي التفريغ.
-- كل نقد للسيلز يجب أن يتضمن: رقم الطالب، التوقيت، الاقتباس الداعم، سبب اعتبار التصرف مشكلة وفق المرجع، بديلًا عمليًا كان يمكن قوله، وخطوة متابعة مقترحة. إذا لم توجد مشكلة مدعومة، قل ذلك صراحة ولا تختلق خطأ.
-- لا تكرر نص المحادثة كاملًا؛ اقتبس القدر اللازم فقط لإثبات النقطة.
-- افحص الرسائل الكتابية الصادرة من السيلز صراحةً من حيث وضوح الفكرة، ملاءمة الرد لسؤال الطالب، المهنية والاحترام، التعاطف، الاختصار المناسب، سلامة الصياغة، ووضوح الخطوة التالية. لا تعتبر اللهجة المصرية أو الأخطاء الإملائية البسيطة خطأً إلا إذا أثرت فعلاً في الفهم أو المهنية.
-- ميّز بصريًا وبعبارات مباشرة بين **خطأ كتابي مثبت** و**فرصة لتحسين الأسلوب**، واكتب هذين الوسمين بصيغة Markdown العريضة نفسها. عند ذكر خطأ، اعرض رقم الطالب والتوقيت والعبارة الأصلية القصيرة حرفيًا، ثم وضّح أثرها وصياغة بديلة أفضل. لا تصف تفضيلًا أسلوبيًا بأنه خطأ.
-- أضف في القسم الأول فقرة بعنوان «جودة الرسائل الكتابية والأسلوب» تلخص نقاط القوة والأخطاء الكتابية المثبتة، مع أدلة قصيرة؛ وإذا لم يظهر خطأ واضح فاكتب ذلك صراحة. هذا تقييم وصفي ضمن المحاور القائمة، ولا تضف وزنًا جديدًا إلى مجموع الدرجات.
-
-### أولاً: التقييم العام لكل ممثل مبيعات:
-- اذكر الدرجة الإجمالية من 100 ووصفًا مهنيًا متزنًا لمستوى الأداء، ثم جدول محاور المرجع: المحور، الوزن، الدرجة، السبب والدليل. اجعل التبرير في الجدول دقيقًا وقابلًا للتحقق، وبجواره رقم الطالب والاقتباس والتوقيت عند الاستدلال على سلوك.
-- اعرض نقاط القوة ومجالات التطوير كلًا على حدة. استخدم أمثلة من عدة محادثات عند توفرها؛ لا تفرض عددًا ثابتًا إذا لم تدعمه الأدلة، ولا تعمم سلوك محادثة واحدة على كل الموظف.
-- قيّم جودة الرسائل النصية الصادرة من السيلز والتفريغات الصوتية المتاحة فقط. خصّص فقرة واضحة لأسلوب الكتابة كما في التعليمات أعلاه. انقل تحليل النبرة كما هو إذا وُجد، واعتبره قرينة مساعدة لا حكمًا على النية.
-
-### ثانياً: مراجعة تفصيلية لجميع المحادثات — لا تكتفِ بنماذج مختارة:
-أنشئ عنوانًا مستقلًا لكل محادثة، واذكر اسم الطالب أو رقمه المتاح في هذا القسم فقط. راجع جميع المحادثات الواردة واحدةً واحدة؛ لا تكتب «مراجعة مختارة» ولا تستبدل بقية المحادثات بأمثلة قليلة. لكل محادثة اكتب: حالة العميل/الصفقة بحذر، ملخص احتياجه وما صرّح به، تقييمًا واضحًا لجودة الرسائل الكتابية الصادرة من السيلز، ما فعله السيلز جيدًا، الأخطاء المثبتة أو فرص التحسين مع اقتباس وتوقيت ورقم الطالب، بديل رد مناسب عند الحاجة، والخطوة التالية. اجعل الخطأ المثبت بارزًا ومنفصلًا عن فرصة التحسين. إذا لم يظهر خطأ كتابي، قل «لم يظهر خطأ كتابي مثبت في الرسائل المتاحة». إذا كانت المحادثة قصيرة فاذكر حدود الدليل بدل الحشو. استهدف 100–180 كلمة لكل محادثة ذات سجل كافٍ.
-
-### ثالثاً: اعتراضات العملاء وفرص التحسين (اختياري):
-- أظهر هذا القسم فقط إذا وجدت اعتراضًا محددًا فعلًا في الرسائل. لكل اعتراض، اذكر موضوعه بوضوح (مثل السعر أو مدة الدراسة)، ورقم الطالب والتوقيت، واقتباسًا قصيرًا يثبت الاعتراض، ثم اشرح رد السيلز وما كان جيدًا أو ما الخطوة الأفضل. إذا لم يظهر اعتراض واضح، احذف القسم بالكامل. ممنوع كتابة مقدمات عامة أو جمل ناقصة مثل «الاعتراضات تركزت حول» دون تسمية الاعتراض ودليل عليه.
-- لا تكرر أعداد المحادثات أو الرسائل أو الصادر والوارد أو الليدات والفولو أب؛ فهي معروضة بالفعل في جدول الإحصائيات أعلى التقرير.
-- لا تذكر نسبة الاستجابة الاحترافية أو إغلاق الصفقات إلا إذا توفر تعريف واضح وبسط ومقام من السجل؛ وإلا اكتب أن النسبة غير قابلة للحساب بدقة. لا تصف أي صفقة بأنها مفقودة أو مغلقة بلا قرينة صريحة.
-
-### رابعاً: توصيات تدريبية:
-- ضع توصيات عملية مرتبة حسب الأولوية، وكل توصية ترتبط بسلوك موثق أو تتضح أنها توصية عامة، وتتضمن تدريبًا أو صياغة بديلة وطريقة متابعة التحسن. تجنب ذكر بروتوكول أو سياسة ملزمة على أنها قائمة ما لم يثبت ذلك في المدخل.
-
-**مهم جداً**: لا تذكر أي حكم على سلوك أي سيلز من دون رقم الطالب أو معرّف الشات، واقتباس حقيقي، وتوقيت متاح. لا تحذف دليلًا بحجة الاختصار، ولا تخلط بين محادثتين أو حسابين.
-
-استخدم عناوين وترقيمًا وقوائم واضحة وجدولًا حقيقيًا لمحاور التقييم، مثل تقرير مرفوع للإدارة. افصل الحقائق المحسوبة عن التقييم النوعي. أجب بالعربية بالكامل، ولا تخمّن الأرقام أو أسماء العملاء أو نتائج البيع، واربط كل نقد باقتباس من السجل.
-
-## صيغة الإخراج:
-أعد JSON صالحًا فقط بالمفاتيح التالية: report (نص التقرير Markdown كاملًا)، dailyScores (مصفوفة تقييم يومي عنصر واحد لكل حساب في التوزيع أعلاه). كل عنصر يحتوي accountId (المعرف حرفيًا من التوزيع)، accountName، overallScore عددًا صحيحًا من 0 إلى 100، improvement (أهم نقطة تطوير مدعومة بمثال قصير)، evidenceStatus (sufficient أو insufficient)، وevidenceNote (سبب مختصر). لا تسقط حسابًا ولا تخترع معرفًا.
-`;
-
-  const scoreSchema = { type: 'OBJECT', properties: {
-    accountId: { type: 'STRING' }, accountName: { type: 'STRING' }, overallScore: { type: 'INTEGER' }, improvement: { type: 'STRING' },
-    evidenceStatus: { type: 'STRING', enum: ['sufficient', 'insufficient'] }, evidenceNote: { type: 'STRING' }
-  }, required: ['accountId', 'accountName', 'overallScore', 'improvement', 'evidenceStatus', 'evidenceNote'] };
-  const responseSchema = { type: 'OBJECT', properties: {
-    report: { type: 'STRING' }, dailyScores: { type: 'ARRAY', items: scoreSchema }
-  }, required: ['report', 'dailyScores'] };
-
+async function callWithFallback({ task, callType, accountId = null, audioInput = false, buildRequest, parse, thinking = 'light' }) {
+  const models = await modelsForTask(task);
   let lastError = null;
-
-  for (let i = 0; i < CANDIDATE_MODELS.length; i++) {
-    const model = CANDIDATE_MODELS[i];
-    let response = null;
-    let usageRecorded = false;
-    try {
-      console.log(`[Gemini] Sending request to Gemini API (model: ${model})...`);
-      
-      const maxOutputTokens = Math.min(32000, Math.max(16000, (Number(stats.chats) || 1) * 240));
-      response = await ai.models.generateContent({ model, contents: prompt, config: {
-        maxOutputTokens, responseMimeType: 'application/json', responseSchema
-      } });
-      await recordUsage(response, { callType: 'daily_report', model, accountId });
-      usageRecorded = true;
-      const output = JSON.parse(response.text || '{}');
-      if (typeof output.report !== 'string' || !Array.isArray(output.dailyScores)) {
-        throw new Error('استجابة التقرير لا تطابق مخطط التقييم اليومي');
-      }
-
-      console.log(`[Gemini] Report received successfully using ${model}.`);
-      return {
-        success: true,
-        report: output.report,
-        scores: output.dailyScores,
-        stats: stats,
-        date: today,
-        model: model
-      };
-    } catch (error) {
-      console.warn(`[Gemini] Model ${model} failed: ${error.message}.`);
-      lastError = error;
-      
-      if (!usageRecorded) {
-        await recordUsage(response, { callType: 'daily_report', model, accountId,
-          status: response ? 'invalid_response' : 'failed', error });
+  for (const model of models) {
+    let useThinking = true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let response = null;
+      try {
+        const request = buildRequest(model);
+        const thinkingConfig = useThinking ? thinkingFor(model, thinking) : null;
+        request.config = { ...(request.config || {}), httpOptions: { timeout: TIMEOUTS[task] || 120000 } };
+        if (thinkingConfig) request.config.thinkingConfig = thinkingConfig;
+        response = await ai.models.generateContent({ model, ...request });
+        const finish = response && response.candidates && response.candidates[0] && response.candidates[0].finishReason;
+        let parsed;
+        try { parsed = parse(response); }
+        catch (parseError) {
+          if (finish === 'MAX_TOKENS') parseError.message = `الإخراج اتقطع لأنه وصل للحد الأقصى (MAX_TOKENS): ${parseError.message}`;
+          throw Object.assign(parseError, { kind: 'invalid_output' });
+        }
+        await recordUsage(response, { callType, model, accountId, audioInput });
+        cooldownUntil.delete(model);
+        return { ...parsed, model };
+      } catch (err) {
+        lastError = err;
+        const kind = err.kind || classifyError(err);
+        await recordUsage(response, { callType, model, accountId, audioInput,
+          status: response ? 'invalid_response' : 'failed', error: err });
+        console.warn(`[Gemini] ${callType} on ${model} failed (${kind}): ${String(err.message).slice(0, 160)}`);
+        if (kind === 'bad_thinking' && useThinking) { useThinking = false; continue; }
+        if (kind === 'auth') return { success: false, error: 'مفتاح Gemini غير صالح أو بدون صلاحية. راجع GEMINI_API_KEY.', fatal: true };
+        if (kind === 'missing_model') { cooldownUntil.set(model, Date.now() + MODEL_LIST_TTL_MS); break; }
+        if (kind === 'quota') { cooldownUntil.set(model, Date.now() + 60000); break; }
+        if (kind === 'transient') {
+          cooldownUntil.set(model, Date.now() + 30000);
+          if (attempt === 0 && models.length === 1) { await sleep(1500 + Math.random() * 1500); continue; }
+          break;
+        }
+        // bad_request أو إخراج غير صالح: نجرب الموديل التالي مرة واحدة فقط بدون انتظار.
+        break;
       }
     }
   }
-
-  console.error('[Gemini] All fallback models failed:', lastError);
-  
-  // صياغة رسالة واضحة للمستخدم
-  let userFriendlyError = lastError ? lastError.message : 'خطأ غير معروف في الاتصال';
-  if (userFriendlyError.includes('503') || userFriendlyError.includes('high demand') || userFriendlyError.includes('UNAVAILABLE')) {
-    userFriendlyError = 'تشهد خوادم الذكاء الاصطناعي ضغطاً استثنائياً مؤقتاً حالياً (High Traffic). يرجى الضغط على "إعادة المحاولة" بعد ثوانٍ قليلة.';
-  }
-
-  return {
-    success: false,
-    error: userFriendlyError,
-    stats: stats,
-    date: today
-  };
+  return { success: false, error: friendlyError(lastError) };
 }
 
-/** Analyze only unseen or changed messages and return an append-only report update. */
+function friendlyError(err) {
+  const msg = err ? String(err.message || err) : 'خطأ غير معروف في الاتصال';
+  const kind = err ? (err.kind || classifyError(err)) : 'transient';
+  if (kind === 'quota') return 'تم استهلاك الحصة المتاحة من Gemini مؤقتًا على كل الموديلات. أعد المحاولة بعد دقيقة.';
+  if (kind === 'transient') return 'تشهد خوادم الذكاء الاصطناعي ضغطًا مؤقتًا (High Traffic). أعد المحاولة بعد ثوانٍ قليلة.';
+  return msg;
+}
+
+function parseJson(response, validate) {
+  const output = JSON.parse(response.text || '{}');
+  const problem = validate(output);
+  if (problem) throw new Error(problem);
+  return output;
+}
+
+// ─────────────────────────────── تعليمات ثابتة ───────────────────────────────
+// كل ما هو ثابت يوضع هنا (systemInstruction) ليكون بادئة مشتركة بين كل الطلبات.
+const REPORT_RULES = `
+## قواعد التقرير الإلزامية
+- الأعداد والأوقات وإحصائيات المتابعة حقائق محسوبة من قاعدة البيانات؛ اعرضها كما هي ولا تعِد حسابها ولا تنسبها لنفسك. «أول رد» هو أول رد مرصود لدور بدأ في الفترة. الانتظار الحالي حد أدنى (≥) إذا بدأ قبل نافذة الرصد.
+- تقييم السلوك استنتاج وليس حقيقة: افصل بين «الواقعة» (ما قاله السيلز حرفيًا) و«الاستنتاج» و«الأثر المحتمل».
+- كل حكم على سلوك سيلز (إيجابي أو سلبي) يذكر رقم واتساب الطالب كما في عنوان المحادثة (أو معرّف الشات مع «رقم واتساب غير متاح»)، والتوقيت، واقتباسًا حرفيًا قصيرًا. لا تخلط بين محادثتين أو حسابين ولا تخترع رقمًا.
+- الحد الأدنى لدرجة يومية قابلة للاعتماد: 3 محادثات و10 رسائل سيلز و5 رسائل عملاء للحساب. لو حالة الحساب في evidenceByAccount هي insufficient اكتب «دليل غير كافٍ» ولا تعرض له درجة، وأعد overallScore=0 مع evidenceStatus="insufficient" (قيمة شكلية لا تُحفظ).
+- المحادثة القصيرة (أقل من 4 رسائل أو أحادية الطرف) لا تكفي لتقييم سلوكها؛ اكتب «دليل غير كافٍ لتقييم هذه المحادثة».
+- لا تستنتج نية أو صفة دائمة من كلمة منفردة، ولا من كثرة الصوتيات أو وقت الإرسال. لا تصف الموظف بالكسل أو الإهمال. لا تصف صفقة بأنها مغلقة أو ضائعة دون دليل صريح.
+- لا تخترع أسعارًا أو شروط منحة أو قبول أو أي معلومة عن السكن أو الجامعات أو الإجراءات. أي معلومة مش مكتوبة صراحة في المرجع أعلاه ممنوع تكتبها كحقيقة، حتى داخل الرد البديل؛ اكتب مكانها [معلومة غير موجودة في المرجع — للتحقق من الإدارة].
+- «موجود في المرجع؟» = نعم فقط لو الإجابة مكتوبة صراحة في نص المرجع أعلاه؛ غير كده = لا.
+- إذا لم يتوفر تفريغ صوت فاذكر أن محتواه غير متاح. تصنيف «مسيء» في الصوت إشارة للمراجعة فقط ما لم يدعمه التفريغ باقتباس.
+- افحص الرسائل الكتابية للسيلز: الوضوح، ملاءمة الرد للسؤال، المهنية، التعاطف، الاختصار، وضوح الخطوة التالية. فرّق بين **خطأ كتابي مثبت** و**فرصة لتحسين الأسلوب** (بالخط العريض). اللهجة المصرية والأخطاء الإملائية البسيطة ليست أخطاء.
+- اكتب كل مخالفة **باسمها** كما في قائمة المخالفات (مثل «إنهاء بدون خطوة تالية»). ممنوع تمامًا كتابة الأكواد (V01، V07...) داخل نص التقرير؛ الأكواد مكانها حقل violationCodes فقط. مع كل مخالفة: رقم الطالب، التوقيت، الاقتباس، وكان المفروض يقول إيه. لو مفيش مخالفة مدعومة قل ذلك صراحة ولا تختلق خطأ.
+- التقرير بيقراه مدير مشغول مش متخصص: جمل قصيرة وبسيطة، بدون مصطلحات إنجليزي إلا اللي متعارف عليه (Follow up)، وبدون حشو أو تكرار. لا تكرر نص المحادثة؛ اقتبس القدر اللازم فقط. أجب بالعربية بالكامل.
+`.trim();
+
+const REPORT_STRUCTURE = `
+## هيكل التقرير المطلوب (Markdown) — قصير وواضح
+تقييم كل شات بالتفصيل بيتعرض في بطاقات منفصلة في الداشبورد، فالتقرير ده **ملخص للمدير** مش مراجعة شات شات. ممنوع جداول المحاور الطويلة.
+### الخلاصة
+3–5 جمل بسيطة: الفريق ماشي إزاي النهارده، أكبر مشكلة متكررة، وأهم حاجة لازم المدير يعملها.
+### تقييم كل سيلز
+لكل حساب عنوان فرعي باسمه (#### الاسم — الدرجة/100 أو «دليل غير كافٍ»)، وتحته بالترتيب:
+- **عمل كويس:** نقطتين بالكتير، كل نقطة بمثال قصير.
+- **محتاج يتصلح:** 3 نقاط بالكتير مرتبة بالأهمية. كل نقطة: اسم المشكلة — مثال (رقم الطالب، التوقيت، «الاقتباس») — كان المفروض يقول: «...».
+- **فين بيقف مع الطلاب:** جملة واحدة عن أبعد مرحلة بيوصلها في رحلة البيع وفين بيقف.
+### مواقف محتاجة تدخل النهارده
+جدول (5 صفوف بالكتير، الأخطر أولًا): الطالب | السيلز | المشكلة | اللي حصل | المطلوب دلوقتي. يشمل: سعر أو باقة غلط، معلومة غلط عن المنحة، سؤال اتساب من غير رد، طالب جاهز ومحدش حدد معاه خطوة. لو مفيش اكتب «لا يوجد».
+### أسئلة الطلاب اللي ملهاش إجابة
+جدول: الطالب | السؤال | اللي حصل | الإجابة موجودة في الـ Playbook؟ — كل الأسئلة اللي ما اتجاوبتش صح أو إجابتها مش في المرجع. لو مفيش اكتب «لا يوجد».
+### المطلوب في التدريب
+3 نقاط بالكتير، كل نقطة: المهارة + جملة جاهزة السيلز يستخدمها.
+`.trim();
+
+const REPORT_SYSTEM = `أنت مدقق جودة مبيعات (Senior Sales QC Auditor) لشركة استشارات دراسة في تركيا. مهمتك تحل محل موظف الـ QC: تقييم التزام كل سيلز بسياسة الشركة في شاتات واتساب بدقة وإنصاف وبأدلة.
+
+${PLAYBOOK_TEXT}
+
+${REPORT_RULES}
+
+${REPORT_STRUCTURE}
+
+## صيغة الإخراج
+JSON صالح فقط: report (نص التقرير Markdown كاملًا) وdailyScores (عنصر لكل حساب في التوزيع، يحتوي accountId حرفيًا من التوزيع، accountName، overallScore عدد صحيح 0–100 محسوب من أوزان المحاور القابلة للتقييم، improvement أهم نقطة تطوير مدعومة بمثال، evidenceStatus sufficient أو insufficient، evidenceNote سبب مختصر، violationCodes مصفوفة أكواد المخالفات المثبتة). لا تسقط حسابًا ولا تخترع معرّفًا.`;
+
+const DELTA_SYSTEM = `أنت مدقق جودة مبيعات (Sales QC Auditor). هذا تحديث تزايدي لتقرير محفوظ: تحلل الرسائل الجديدة فقط وفق المرجع.
+
+${PLAYBOOK_TEXT}
+
+${REPORT_RULES}
+
+## مهمة التحديث
+- حلّل الرسائل الجديدة أو التي اكتمل تفريغها فقط. لا تعِد تحليل محادثات قديمة ولا تكرر التقرير السابق ولا أعداد النشاط.
+- لكل محادثة متأثرة، باختصار وبجمل بسيطة: الجديد، المرحلة اللي وصلها السيلز، أي مخالفة جديدة باسمها ودليلها (بدون أكواد)، والخطوة التالية.
+- dailyScores: درجة محدثة لكل حساب في stats.perAccount. ابدأ من الدرجة السابقة كخط أساس وعدّلها فقط بقدر ما تثبته الأدلة الجديدة (ارفعها لسلوك جيد مثبت، واخفضها لمخالفة مثبتة)، ولا تغيّرها أكثر من 15 نقطة في تحديث واحد إلا لمخالفة high مثبتة.
+- إذا لم يوجد تغيير سلوكي ذو دلالة اجعل appendix فارغًا.
+
+## صيغة الإخراج
+JSON صالح فقط: appendix (Markdown) وdailyScores (accountId وaccountName وoverallScore 0–100 وimprovement وevidenceStatus وevidenceNote وviolationCodes).`;
+
+const axisKeys = SCORE_AXES.map(a => a.key);
+const violationCodes = POLICY_VIOLATIONS.map(v => v.code);
+
+const scoreSchema = { type: 'OBJECT', properties: {
+  accountId: { type: 'STRING' }, accountName: { type: 'STRING' }, overallScore: { type: 'INTEGER' }, improvement: { type: 'STRING' },
+  evidenceStatus: { type: 'STRING', enum: ['sufficient', 'insufficient'] }, evidenceNote: { type: 'STRING' },
+  violationCodes: { type: 'ARRAY', items: { type: 'STRING', enum: violationCodes } }
+}, required: ['accountId', 'accountName', 'overallScore', 'improvement', 'evidenceStatus', 'evidenceNote'] };
+
+function periodLabel(period) {
+  return period === 'last7days' ? 'آخر 7 أيام متحركة' : period === 'last48h' ? 'آخر 48 ساعة متحركة'
+    : period === 'yesterday' ? 'أمس من منتصف الليل حتى نهايته' : 'اليوم من منتصف الليل حتى الآن';
+}
+
+/**
+ * تحليل محادثات فترة كاملة وإصدار تقرير QC شامل.
+ */
+async function analyzeDailyChats(formattedChats, stats, reportDate, audioSummary = null, accountId = null, period = 'today') {
+  const today = reportDate || new Date().toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  const chats = Number(stats.chats) || 1;
+  // كل ما زاد عدد المحادثات نقصّر مراجعة كل محادثة حتى لا يتقطع الإخراج عند الحد الأقصى.
+  const perChatWords = chats > 80 ? '40–70' : chats > 40 ? '60–100' : '100–180';
+
+  const prompt = `
+## الفترة: ${today} — ${periodLabel(period)}
+
+## إحصائيات محسوبة من قاعدة البيانات (اعرضها كما هي):
+- ممثلو المبيعات النشطون: ${stats.accounts || 0}
+- المحادثات: ${stats.chats || 0}
+- إجمالي الرسائل: ${stats.total_messages || stats.messages || 0} (صادر من السيلز: ${stats.sales_messages || 0}، وارد من العملاء: ${stats.customer_messages || 0})
+- ليدات جديدة: ${stats.leadCount || 0} — فولو أب: ${stats.followupCount || 0}
+- التوزيع لكل حساب: ${JSON.stringify(stats.perAccount || {})}
+- إحصائيات المتابعة والرد: ${JSON.stringify(stats.responseMetrics || {})}
+- كفاية الأدلة لكل حساب: ${JSON.stringify(stats.evidenceByAccount || {})}
+- مؤشرات الرسائل النصية فقط (محسوبة محليًا): ${JSON.stringify(stats.textActivityByAccount || {})}
+
+## المحادثات:
+${formattedChats}
+
+${audioSummary ? `## الرسائل الصوتية وتفريغها:\n${audioSummary}\n` : ''}
+اكتب التقرير وفق الهيكل والمرجع. طول مراجعة كل محادثة ذات سجل كافٍ: ${perChatWords} كلمة.`;
+
+  const maxOutputTokens = Math.min(60000, Math.max(16000, chats * 450));
+  const result = await callWithFallback({
+    task: 'report', callType: 'daily_report', accountId, thinking: 'report',
+    buildRequest: () => ({ contents: prompt, config: {
+      systemInstruction: REPORT_SYSTEM, maxOutputTokens, responseMimeType: 'application/json',
+      responseSchema: { type: 'OBJECT', properties: { report: { type: 'STRING' }, dailyScores: { type: 'ARRAY', items: scoreSchema } }, required: ['report', 'dailyScores'] }
+    } }),
+    parse: response => parseJson(response, out => (typeof out.report !== 'string' || !Array.isArray(out.dailyScores)) ? 'استجابة التقرير لا تطابق مخطط التقييم' : null)
+  });
+
+  if (result.success === false) return { success: false, error: result.error, stats, date: today };
+  return { success: true, report: humanizeViolationCodes(result.report), scores: result.dailyScores, stats, date: today, model: result.model, playbookVersion: PLAYBOOK_VERSION };
+}
+
+/** تحليل الرسائل الجديدة فقط وإرجاع ملحق يُضاف للتقرير المحفوظ. */
 async function analyzeDailyChatsDelta(formattedDelta, stats, reportDate, audioSummary, previousScores = [], accountId = null, period = 'today') {
   const prompt = `
-أنت مدقق جودة أداء مبيعات. هذا تحديث تزايدي لتقرير محفوظ سابقًا عن الفترة ${reportDate} (${period === 'last7days' ? 'آخر 7 أيام' : period === 'last48h' ? 'آخر 48 ساعة' : period === 'yesterday' ? 'أمس' : 'اليوم'}).
-
-حلّل الرسائل الجديدة أو التي اكتمل تفريغها فقط كما وردت أدناه. لا تعِد تحليل أي محادثة قديمة ولا تكرر نص التقرير السابق. أخرج ملحقًا يُضاف إلى نهاية التقرير المحفوظ، يعرض التغيير السلوكي الجديد بالتفصيل، ولا يكرر أعداد النشاط الظاهرة في جدول الإحصائيات أعلى التقرير.
-
+## الفترة: ${reportDate} — ${periodLabel(period)}
 الأعداد الحالية الدقيقة: ${JSON.stringify(stats)}
 التقييمات المحفوظة قبل هذا التحديث: ${JSON.stringify(previousScores)}
 
 ## رسائل نصية جديدة أو متغيرة فقط:
 ${formattedDelta || 'لا توجد رسائل نصية جديدة.'}
 
-${audioSummary ? `## تفريغات صوتية جديدة أو مكتملة فقط:\n${audioSummary}\n` : ''}
+${audioSummary ? `## تفريغات صوتية جديدة أو مكتملة فقط:\n${audioSummary}\n` : ''}`;
+  const deltaChats = Math.max(1, Number(stats.deltaChats) || 1);
+  const maxOutputTokens = Math.min(8000, Math.max(1500, deltaChats * 700));
 
-قواعد التقرير:
-- لكل استنتاج سلوكي اذكر رقم واتساب الطالب كما يظهر في عنوان المحادثة، وتوقيتًا واقتباسًا حرفيًا. إذا لم يوجد رقم فاستخدم معرّف الشات وصرّح بأن الهاتف غير متاح.
-- اكتب لكل محادثة متأثرة ما الجديد، وما الذي يثبته الدليل، وما أثره المحتمل، والخطوة التالية. لا تكرر المحادثات أو الأدلة القديمة.
-- إذا تضمنت الرسائل الجديدة نصوصًا صادرة من السيلز، قيّم وضوحها ومهنيتها وتعاطفها وملاءمتها للسؤال. اذكر **خطأ كتابي مثبت** فقط عند وجود دليل واضح، مع رقم الطالب والتوقيت والاقتباس الحرفي وأثره وصياغة بديلة؛ وافصل ذلك عن **فرصة لتحسين الأسلوب**. اكتب الوسمين بالخط العريض، وإذا لم يوجد خطأ مدعوم فاكتب ذلك، ولا تنتقد اللهجة أو الأخطاء البسيطة غير المؤثرة.
-- افصل بين الحقيقة والاستنتاج، ولا تخترع الأسعار أو نتائج الصفقات أو نية الموظف. لا تحكم على تفريغ صوت لم يكتمل.
-- أرقام المتابعة في stats.responseMetrics حقائق محسوبة من قاعدة البيانات؛ لا تعد حسابها. «أول رد» هو أول رد مرصود لدور بدأ في الفترة. الانتظار الحالي مرصود من الفترة المتاحة فقط ويكون حدًا أدنى إذا بدأت نافذة الانتظار قبل ذلك.
-- عند مراجعة تفريغ صوت جديد، اذكر الإساءة فقط إذا دعمها النص بوضوح، مع اقتباس قصير وتوقيت ورقم الطالب؛ لا تخلط بين النبرة المنزعجة والإساءة اللفظية.
-- استخدم أرقام قاعدة البيانات الحالية كما هي ولا تعِد عدّها من نص الرسائل.
-- إذا كان حساب في stats.evidenceByAccount غير كافٍ، اكتب «دليل غير كافٍ» ولا تعرض له درجة في الملحق، وأعد overallScore=0 كقيمة شكلية وevidenceStatus="insufficient" مع السبب. التطبيق لا يحفظ القيمة الشكلية ولا يعرضها كدرجة.
-- لا تستنتج صفة من محادثة قصيرة (أقل من 4 رسائل أو أحادية الطرف)؛ اذكر أن دليلها غير كافٍ.
-- dailyScores: أعد تقييمًا محدثًا لكل حساب ظاهر في stats.perAccount، مع الاستفادة من الدرجة السابقة كخط أساس ومن الأدلة الجديدة فقط كتغيير. لا تعِد تقييم تفاصيل سابقة غير موجودة هنا، ولا تخفض أو ترفع الدرجة دون دليل جديد. اكتب improvement موجزًا ومدعومًا، وحدد evidenceStatus وevidenceNote.
-- إذا لم يوجد تغيير سلوكي ذي دلالة، اجعل appendix فارغًا. لا تنشئ عنوان ملحق أو عبارة عامة لمجرد وجود رسائل جديدة.
-
-أعد JSON صالحًا فقط: appendix (نص Markdown للملحق)، dailyScores (مصفوفة عنصر لكل حساب نشط تتضمن accountId وaccountName وoverallScore بين 0 و100 وimprovement وevidenceStatus وevidenceNote).
-`;
-  const scoreSchema = { type: 'OBJECT', properties: {
-    accountId: { type: 'STRING' }, accountName: { type: 'STRING' }, overallScore: { type: 'INTEGER' }, improvement: { type: 'STRING' },
-    evidenceStatus: { type: 'STRING', enum: ['sufficient', 'insufficient'] }, evidenceNote: { type: 'STRING' }
-  }, required: ['accountId', 'accountName', 'overallScore', 'improvement', 'evidenceStatus', 'evidenceNote'] };
-  const responseSchema = { type: 'OBJECT', properties: {
-    appendix: { type: 'STRING' }, dailyScores: { type: 'ARRAY', items: scoreSchema }
-  }, required: ['appendix', 'dailyScores'] };
-  const model = GEMINI_MODEL;
-  try {
-    // Cap output using only the delta size; don't pay for a full-report-sized
-    // answer just because the cached report covers many historical chats.
-    const chats = Math.max(1, Number(stats.deltaChats) || 1);
-    const maxOutputTokens = Math.min(6000, Math.max(1200, chats * 700));
-    const response = await ai.models.generateContent({ model, contents: prompt, config: {
-      maxOutputTokens, responseMimeType: 'application/json', responseSchema
-    } });
-    await recordUsage(response, { callType: 'daily_report', model, accountId });
-    const output = JSON.parse(response.text || '{}');
-    if (typeof output.appendix !== 'string' || !Array.isArray(output.dailyScores)) throw new Error('استجابة تحديث التقرير غير مكتملة');
-    return { success: true, appendix: output.appendix, scores: output.dailyScores, model };
-  } catch (error) {
-    await recordUsage(null, { callType: 'daily_report', model, accountId, status: 'failed', error });
-    return { success: false, error: error.message || 'تعذر تحليل الرسائل الجديدة' };
-  }
+  const result = await callWithFallback({
+    task: 'delta', callType: 'daily_report', accountId, thinking: 'light',
+    buildRequest: () => ({ contents: prompt, config: {
+      systemInstruction: DELTA_SYSTEM, maxOutputTokens, responseMimeType: 'application/json',
+      responseSchema: { type: 'OBJECT', properties: { appendix: { type: 'STRING' }, dailyScores: { type: 'ARRAY', items: scoreSchema } }, required: ['appendix', 'dailyScores'] }
+    } }),
+    parse: response => parseJson(response, out => (typeof out.appendix !== 'string' || !Array.isArray(out.dailyScores)) ? 'استجابة تحديث التقرير غير مكتملة' : null)
+  });
+  if (result.success === false) return { success: false, error: result.error };
+  return { success: true, appendix: humanizeViolationCodes(result.appendix), scores: result.dailyScores, model: result.model };
 }
 
+// ─────────────────────────────── تقييم QC لكل شات ───────────────────────────────
+const CHAT_QC_SYSTEM = `أنت مسؤول جودة (QC) ومسؤول CRM لشركة استشارات دراسة في تركيا. تقيّم محادثة واتساب واحدة بين سيلز وطالب/ولي أمر وفق المرجع، وتكتب ملف الطالب.
 
-/**
- * تحليل محادثة واحدة بشكل فوري.
- */
-async function analyzeSingleChat(messages, customerName, salesRepName, accountId = null) {
-  const formattedChat = messages
-    .map(m => `[${m.display_time || m.timestamp}] ${m.sender === 'sales' ? `${salesRepName} (السيلز)` : `${customerName} (العميل)`}: ${m.text}`)
+${PLAYBOOK_TEXT}
+
+## قواعد
+- كل مخالفة لازم يكون معاها اقتباس حرفي قصير من رسالة السيلز (quote) وتوقيتها (time) كما يظهر في السجل. لو المخالفة إن السيلز ما ردش (زي تجاهل سؤال)، الاقتباس يكون سؤال الطالب وquoteFrom = "customer"؛ غير كده quoteFrom = "sales". بدون دليل لا تسجل مخالفة.
+- explanation: جملة واحدة بسيطة توضح الغلط ليه غلط. betterReply (إلزامي): الرسالة اللي كان المفروض السيلز يبعتها بالظبط، بالعامية المصرية المهذبة، جاهزة للنسخ. ممنوع منعًا باتًا تكتب فيها أي معلومة مش مكتوبة حرفيًا في المرجع أعلاه (سكن، جامعات، مواعيد، سن، استرداد فلوس...). لو إجابة السؤال مش في المرجع، الرد الصح هو التزام صادق بميعاد، مثال: «سؤال مهم جدًا 🙏 هتأكدلك من النقطة دي بالظبط وأرجعلك النهارده قبل الساعة 6، وتحب نكمل في ورقك على ما أرد عليك؟».
+- المحور اللي مرحلته لم تظهر في المحادثة: score = null مع note «غير قابل للتقييم». overallScore = مجموع درجات المحاور القابلة للتقييم ÷ مجموع أوزانها × 100 (عدد صحيح).
+- درجة كل محور من 0 حتى وزنه.
+- لو المحادثة أقل من 4 رسائل أو من طرف واحد: evidenceStatus = "insufficient" وoverallScore = 0 ولا مخالفات إلا لو صريحة جدًا.
+- journeyStage = أبعد مرحلة (1–9) نفّذها السيلز بشكل صحيح في المحادثة.
+- nextStep.defined = true فقط لو السيلز حدد صراحة: الطالب هيعمل إيه + إمتى (أو ميعاد المتابعة الجاية).
+- لا تخترع معلومات عن الطالب. ما لم يُذكر يُكتب «غير مذكور».
+- packageDiscussed: الباقة اللي السيلز عرضها أو رشحها فعلًا (launch / excellence / integrated)، أو none لو مفيش باقة اتعرضت، أو unclear. priceQuoted = السعر كما كتبه السيلز حرفيًا (أو فارغ). priceCorrect = false لو السعر أو الاسم أو الخدمات المذكورة مخالفة للمعتمد (وسجّل V16). لو مفيش سعر مذكور اجعلها true.
+- unansweredQuestions: كل سؤال حقيقي سأله الطالب/ولي الأمر وحالته واحدة من: no_reply (محدش رد عليه)، unable (السيلز قال مش عارف/هسأل ومرجعش بإجابة في السجل)، wrong (إجابة خاطئة أو متناقضة مع المرجع)، vague (رد عام مايجاوبش السؤال)، answered (اتجاوب صح). اكتب السؤال بصياغة الطالب مختصرة، وinPlaybook = true لو إجابته موجودة في المرجع أعلاه. playbookAnswer = الإجابة منقولة من نص المرجع لو مكتوبة فيه صراحة، وإلا فارغ (ممنوع تأليف إجابة). أدرج فقط الأسئلة اللي حالتها غير answered، أو اللي إجابتها مش موجودة في المرجع حتى لو السيلز جاوب (عشان الإدارة تضيفها للـ Playbook). لا تدرج التحيات أو الأسئلة الشكلية.
+- deal (حالة الصفقة — أهم حقل للإدارة): اقرا الشات كله بالترتيب من أوله لآخره، والتسجيلات الصوتية ([تسجيل صوتي: ...]) ليها نفس وزن الرسايل المكتوبة بالظبط. احكم على **آخر موقف** للطالب/ولي الأمر، مش أول موقف:
+  • committed = الطالب أو ولي الأمر قال صراحة إنه هيدفع/هييجي المكتب يدفع/حدد ميعاد دفع أو زيارة للدفع، أو دفع فعلًا (ديل شبه مقفول، probability 85–95).
+  • waiting_family = الطالب مهتم بس مستني رأي/موافقة أهله أو بيشاورهم ولسه مردوش (probability 35–60).
+  • no_money = قال صراحة مفيش فلوس / مش قادر يدفع / الميزانية مش كفاية / مستني فلوس ومش عارف إمتى (probability 5–20).
+  • backed_out = كان وافق أو قال هيدفع، وبعدين رجع في كلامه وقال مش هيكمل/هيلغي/لقى مكان تاني (probability 0–10). ده له الأولوية لو آخر موقف كان التراجع. (لو رفض من الأول بسبب السعر من غير ما يكون وافق قبل كده → no_money لو السبب فلوس، أو cold لو مش مهتم.)
+  • negotiating = مهتم وبيسأل عن السعر/التقسيط/التفاصيل/بيقارن ولسه ماخدش قرار (probability 20–50).
+  • cold = مبطل يرد على السيلز من فترة أو قال مش مهتم (probability 0–10).
+  • none = لسه مفيش كلام عن دفع أو قرار (تعارف أو أسئلة أولية) (probability 0–15).
+  evidence = اقتباس حرفي قصير من كلام الطالب/ولي الأمر نفسه (مكتوب أو من تفريغ الفويس) هو اللي بنيت عليه الحكم، وevidenceTime توقيته، وevidenceSource = text أو voice. reason = جملة واحدة بالعامية تشرح الحكم. history = لو الموقف اتغير خلال الشات، اكتب التسلسل باختصار بالتواريخ (مثال: «يوم 10 قال هيدفع الخميس ← يوم 14 قال أهله رفضوا»)، وإلا فارغ. blocker = إيه اللي مانع القفل دلوقتي (أو فارغ). ممنوع تحكم committed من غير جملة صريحة من الطالب/ولي الأمر. evidence لازم يكون كلام الطالب/ولي الأمر بس، ممنوع تقتبس كلام السيلز. لو المحادثة داخلية بين موظفين أو مش مع طالب فعلي → status = none.
+- conduct (سلوك محتاج انتباه الإدارة): راجع العلاقة بين السيلز والطالب/ولي الأمر في الشات كله (مكتوب + فويسات). سجّل فقط اللي فيه دليل صريح:
+  • excessive_joking = هزار زيادة عن اللزوم أو قلة احترام متبادلة أو ألفاظ سوقية/تريقة بتخرج عن صورة شركة محترمة (الهزار الخفيف المهذب مش مشكلة).
+  • personal = كلام شخصي مالوش علاقة بالشغل، تقرب أو غزل أو طلب مقابلة/تواصل شخصي، أو كلام عن مواضيع خاصة.
+  • side_deal = السيلز بيطلب فلوس على رقمه/محفظته الشخصية، أو عرض خصم أو سعر مش معتمد "من تحت لتحت"، أو بيحاول ياخد الطالب برة الشركة أو لشركة/شخص تاني.
+  • badmouthing = السيلز بيتكلم وحش عن الشركة أو زمايله أو بيقلل منها قدام الطالب.
+  • suspicious = أي حاجة غريبة تانية تستاهل مراجعة (تهديد، ضغط غير طبيعي، طلب بيانات حساسة مالهاش لازمة، وعود خطيرة، تناقض مريب).
+  flags = قايمة بكل نوع ظهر، ولكل واحد: type، severity (low/medium/high)، quote حرفي قصير، quoteFrom (sales/customer)، time، explanation (جملة واحدة بالعامية: إيه الغريب في ده). لو مفيش حاجة: flags فاضية. ممنوع تسجل حاجة من غير اقتباس حرفي، وممنوع تعتبر الود العادي أو الإيموجي أو "حبيبي/يا باشا" مخالفة لوحدها.
+- brief: ملخص ملف الطالب بالعربية في نقاط قصيرة: التخصص والوجهة، الخلفية الدراسية، الميزانية/الموقف المالي، صاحب القرار، المخاوف والاعتراضات، موقف الأوراق، آخر اتفاق، والخطوة التالية. ابنِ على الملف السابق إن وُجد وادمج المستجدات.
+
+## صيغة الإخراج
+JSON صالح فقط مطابق للمخطط.`;
+
+const CONDUCT_TYPES = ['excessive_joking', 'personal', 'side_deal', 'badmouthing', 'suspicious'];
+function normalizeConduct(conduct) {
+  const flags = (conduct && Array.isArray(conduct.flags) ? conduct.flags : [])
+    .filter(f => f && CONDUCT_TYPES.includes(f.type) && String(f.quote || '').trim())
+    .map(f => ({
+      type: f.type,
+      severity: ['low', 'medium', 'high'].includes(f.severity) ? f.severity : 'medium',
+      quote: String(f.quote).trim().slice(0, 400),
+      quoteFrom: f.quoteFrom === 'customer' ? 'customer' : 'sales',
+      time: String(f.time || '').trim(),
+      explanation: String(f.explanation || '').trim()
+    }));
+  return { flags };
+}
+const DEAL_STATUSES = ['committed', 'waiting_family', 'no_money', 'backed_out', 'negotiating', 'cold', 'none'];
+const DEAL_PROBABILITY_RANGE = { committed: [85, 95], waiting_family: [35, 60], no_money: [5, 20], backed_out: [0, 10], negotiating: [20, 50], cold: [0, 10], none: [0, 15] };
+function normalizeDeal(deal) {
+  const d = deal && typeof deal === 'object' ? deal : {};
+  let status = DEAL_STATUSES.includes(d.status) ? d.status : 'none';
+  // الدليل لازم يكون كلام الطالب: لو الموديل اقتبس السيلز نشيله
+  let evidence = String(d.evidence || '').replace(/^\s*\[[^\]]{1,25}\]\s*/, '').trim();
+  if (/^(?:السيلز|sales)\b/i.test(evidence) || /السيلز\s*\(/.test(evidence)) evidence = '';
+  d.evidence = evidence;
+  // مفيش اقتباس من الطالب = منقدرش نقول ديل مقفول
+  if (status === 'committed' && !String(d.evidence || '').trim()) status = 'negotiating';
+  const [lo, hi] = DEAL_PROBABILITY_RANGE[status];
+  const p = Number(d.probability);
+  return {
+    status,
+    probability: Number.isFinite(p) ? Math.max(lo, Math.min(hi, Math.round(p))) : Math.round((lo + hi) / 2),
+    evidence: String(d.evidence || '').trim(),
+    evidenceTime: String(d.evidenceTime || '').trim(),
+    evidenceSource: d.evidenceSource === 'voice' ? 'voice' : 'text',
+    reason: String(d.reason || '').trim(),
+    history: String(d.history || '').trim(),
+    blocker: String(d.blocker || '').trim()
+  };
+}
+
+const chatQcSchema = { type: 'OBJECT', properties: {
+  brief: { type: 'STRING' },
+  summary: { type: 'STRING' },
+  overallScore: { type: 'INTEGER' },
+  evidenceStatus: { type: 'STRING', enum: ['sufficient', 'insufficient'] },
+  journeyStage: { type: 'INTEGER' },
+  leadType: { type: 'STRING', enum: LEAD_TYPES },
+  leadPriority: { type: 'STRING', enum: LEAD_PRIORITIES },
+  decisionMaker: { type: 'STRING', enum: DECISION_MAKERS },
+  axes: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
+    key: { type: 'STRING', enum: axisKeys }, score: { type: 'INTEGER', nullable: true }, note: { type: 'STRING' }
+  }, required: ['key', 'note'] } },
+  violations: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
+    code: { type: 'STRING', enum: violationCodes }, quote: { type: 'STRING' }, time: { type: 'STRING' },
+    explanation: { type: 'STRING' }, betterReply: { type: 'STRING' }, quoteFrom: { type: 'STRING', enum: ['sales', 'customer'] }
+  }, required: ['code', 'quote', 'explanation', 'betterReply'] } },
+  strengths: { type: 'ARRAY', items: { type: 'STRING' } },
+  packageDiscussed: { type: 'STRING', enum: PACKAGE_KEYS },
+  priceQuoted: { type: 'STRING' },
+  priceCorrect: { type: 'BOOLEAN' },
+  unansweredQuestions: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
+    question: { type: 'STRING' }, time: { type: 'STRING' }, askedBy: { type: 'STRING', enum: ['student', 'parent', 'unknown'] },
+    status: { type: 'STRING', enum: ['no_reply', 'unable', 'wrong', 'vague', 'answered'] },
+    salesReply: { type: 'STRING' }, inPlaybook: { type: 'BOOLEAN' }, playbookAnswer: { type: 'STRING' }
+  }, required: ['question', 'status', 'inPlaybook'] } },
+  concerns: { type: 'ARRAY', items: { type: 'STRING' } },
+  nextStep: { type: 'OBJECT', properties: {
+    defined: { type: 'BOOLEAN' }, description: { type: 'STRING' }, due: { type: 'STRING' }
+  }, required: ['defined', 'description'] },
+  conduct: { type: 'OBJECT', properties: {
+    flags: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
+      type: { type: 'STRING', enum: CONDUCT_TYPES }, severity: { type: 'STRING', enum: ['low', 'medium', 'high'] },
+      quote: { type: 'STRING' }, quoteFrom: { type: 'STRING', enum: ['sales', 'customer'] }, time: { type: 'STRING' }, explanation: { type: 'STRING' }
+    }, required: ['type', 'severity', 'quote', 'explanation'] } }
+  }, required: ['flags'] },
+  deal: { type: 'OBJECT', properties: {
+    status: { type: 'STRING', enum: DEAL_STATUSES }, probability: { type: 'INTEGER' },
+    evidence: { type: 'STRING' }, evidenceTime: { type: 'STRING' }, evidenceSource: { type: 'STRING', enum: ['text', 'voice'] },
+    reason: { type: 'STRING' }, history: { type: 'STRING' }, blocker: { type: 'STRING' }
+  }, required: ['status', 'probability', 'reason'] }
+}, required: ['deal', 'conduct', 'brief', 'summary', 'overallScore', 'evidenceStatus', 'journeyStage', 'leadType', 'leadPriority', 'decisionMaker', 'axes', 'violations', 'nextStep', 'packageDiscussed', 'unansweredQuestions'] };
+
+function formatChatForQc(messages, customerName) {
+  return (messages || [])
+    .slice(-(Number(process.env.QC_MAX_MESSAGES) || 400))
+    .map(m => {
+      const senderLabel = m.sender === 'sales' ? `السيلز (${m.accountName || m.account_name || ''})` : (customerName || 'الطالب');
+      const time = m.displayTime || m.display_time || m.timestamp || '';
+      const text = m.type === 'audio' ? `[تسجيل صوتي: ${m.transcript || 'بدون تفريغ'}]` : (m.text || '');
+      return `[${time}] ${senderLabel}: ${text}`;
+    })
     .join('\n');
+}
 
-  const prompt = `
-أنت خبير مبيعات. حلل هذه المحادثة بين سيلز وعميل وأعطني:
-${SALES_PLAYBOOK_RUBRIC}
-1. تقييم أداء السيلز من 100 وفق أوزان المرجع، مع الدرجات والأدلة المتاحة فقط
-2. الأخطاء المرتكبة مع الرد البديل الصح
-3. حالة الصفقة (ناجحة/مهتم/ضائعة/تحتاج متابعة)
-4. توصية واحدة لتحسين الأداء
+/** يصحح درجة الشات من المحاور (لا نثق في حساب الموديل للنسبة) ويقص القيم الشاذة. */
+// لو السؤال إجابته مش في الـ Playbook، الرد البديل لازم يكون التزام بميعاد مش معلومة مؤلفة.
+function questionWords(text) {
+  return new Set(String(text || '').replace(/[؟?.,!،«»"']/g, ' ').split(/\s+/).filter(w => w.length > 2));
+}
+function sameQuestion(a, b) {
+  const wa = questionWords(a), wb = questionWords(b);
+  if (!wa.size || !wb.size) return false;
+  let common = 0;
+  for (const w of wa) if (wb.has(w)) common++;
+  return common / Math.min(wa.size, wb.size) >= 0.5;
+}
+function safeBetterReply(violation, questions) {
+  if (violation.quoteFrom !== 'customer' && violation.code !== 'V14') return violation.betterReply || '';
+  const q = questions.find(item => sameQuestion(item.question, violation.quote));
+  if (!q || q.inPlaybook) return violation.betterReply || '';
+  return 'سؤال مهم جدًا 🙏 هتأكدلك من النقطة دي بالظبط من الإدارة وأرجعلك النهارده قبل آخر اليوم، وعلى ما أرد عليك نكمل في باقي خطوات ملفك.';
+}
 
-المحادثة:
-${formattedChat}
-
-أجب بالعربية بشكل مختصر وعملي.
-`;
-
-  for (const model of CANDIDATE_MODELS) {
-    try {
-      const response = await ai.models.generateContent({
-        model: model,
-        contents: prompt,
-        config: { maxOutputTokens: 1200 },
-      });
-      await recordUsage(response, { callType: 'single_chat', model, accountId });
-      return { success: true, analysis: response.text, model };
-    } catch (error) {
-      await recordUsage(null, { callType: 'single_chat', model, accountId, status: 'failed', error });
-      console.warn(`[Gemini] Single chat analysis with ${model} failed, trying next...`);
-    }
-  }
-
-  return { success: false, error: 'تعذر التحليل بواسطة الموديلات المتاحة' };
+function normalizeChatQc(out) {
+  const weights = Object.fromEntries(SCORE_AXES.map(a => [a.key, a.weight]));
+  const axes = (out.axes || []).filter(a => weights[a.key] !== undefined).map(a => ({
+    key: a.key, note: a.note || '',
+    score: Number.isFinite(a.score) ? Math.max(0, Math.min(weights[a.key], Math.round(a.score))) : null
+  }));
+  const scored = axes.filter(a => a.score !== null);
+  const totalWeight = scored.reduce((s, a) => s + weights[a.key], 0);
+  let overallScore = totalWeight ? Math.round(scored.reduce((s, a) => s + a.score, 0) / totalWeight * 100) : 0;
+  // مفيش ولا محور قابل للتقييم = الشات مش كفاية للحكم (مش درجة صفر).
+  if (!totalWeight) out = { ...out, evidenceStatus: 'insufficient' };
+  if (out.evidenceStatus === 'insufficient') overallScore = 0;
+  return {
+    ...out, axes, overallScore,
+    summary: humanizeViolationCodes(out.summary || ''),
+    brief: humanizeViolationCodes(out.brief || ''),
+    journeyStage: Math.max(0, Math.min(9, Number(out.journeyStage) || 0)),
+    violations: (out.violations || []).filter(v => v.code && v.quote)
+      .map(v => ({ ...v, explanation: humanizeViolationCodes(v.explanation || ''), betterReply: safeBetterReply(v, out.unansweredQuestions || []) })),
+    unansweredQuestions: (out.unansweredQuestions || [])
+      .filter(q => q && q.question && (q.status !== 'answered' || q.inPlaybook === false)),
+    packageDiscussed: out.packageDiscussed || 'none',
+    priceCorrect: out.priceCorrect !== false,
+    deal: normalizeDeal(out.deal),
+    conduct: normalizeConduct(out.conduct),
+    playbookVersion: PLAYBOOK_VERSION
+  };
 }
 
 /**
- * تحليل رسالة صوتية واحدة: تفريغ الكلام + نبرة الصوت.
- * @param {string} filePath - مسار ملف OGG المحفوظ
- * @param {string} sender   - 'sales' | 'customer'
- * @param {string} repName  - اسم السيلز
- * @param {string} customerName - اسم العميل
+ * توليد/تحديث ملف الطالب + تقييم QC للشات في طلب واحد (أرخص من طلبين).
+ * يرجع { success, brief, qc, model }.
  */
-async function transcribeAudio(filePath, sender, repName, customerName, accountId = null) {
-  const fs = require('fs');
+async function generateCustomerBrief({ customerName, customerPhone, messages, existingBrief = '', accountId = null }) {
+  const prompt = `
+بيانات الطالب: الاسم: ${customerName || 'غير محدد'} — الهاتف: ${customerPhone || 'غير محدد'}
+${existingBrief ? `## ملف الطالب السابق:\n${existingBrief}\n` : '## لا يوجد ملف سابق لهذا الطالب.\n'}
+## سجل المحادثة:
+${formatChatForQc(messages, customerName) || 'لا توجد رسائل مسجلة.'}`;
 
-  if (!fs.existsSync(filePath)) {
-    return { success: false, error: 'ملف الصوت غير موجود' };
-  }
+  const result = await callWithFallback({
+    task: 'chat_qc', callType: 'chat_qc', accountId, thinking: 'light',
+    buildRequest: () => ({ contents: prompt, config: {
+      systemInstruction: CHAT_QC_SYSTEM, maxOutputTokens: 6000, responseMimeType: 'application/json', responseSchema: chatQcSchema
+    } }),
+    parse: response => parseJson(response, out => typeof out.brief !== 'string' || !Array.isArray(out.axes) ? 'استجابة تقييم الشات غير مكتملة' : null)
+  });
+  if (result.success === false) return { success: false, error: result.error || 'تعذر تقييم الشات عبر الموديلات المتاحة' };
+  const { brief, model, ...qc } = result;
+  return { success: true, brief: String(brief || '').trim(), qc: normalizeChatQc(qc), model };
+}
+
+/** تحليل محادثة واحدة فوريًا (نص Markdown مختصر) — يعتمد على نفس تقييم الـ QC المنظم. */
+async function analyzeSingleChat(messages, customerName, salesRepName, accountId = null) {
+  const normalized = (messages || []).map(m => ({ ...m, accountName: m.accountName || salesRepName }));
+  const result = await generateCustomerBrief({ customerName, messages: normalized, accountId });
+  if (!result.success) return result;
+  const qc = result.qc;
+  const lines = [
+    `**الدرجة:** ${qc.evidenceStatus === 'insufficient' ? 'دليل غير كافٍ' : `${qc.overallScore}/100`} — **المرحلة:** ${qc.journeyStage}/9`,
+    `**الملخص:** ${qc.summary}`,
+    ...qc.violations.map(v => `- **${humanizeViolationCodes(v.code).trim()}** «${v.quote}» ${v.time ? `(${v.time})` : ''}: ${v.explanation}${v.betterReply ? ` — بديل: ${v.betterReply}` : ''}`),
+    `**الخطوة التالية:** ${qc.nextStep && qc.nextStep.defined ? qc.nextStep.description : 'لم تُحدد خطوة تالية واضحة'}`
+  ];
+  return { success: true, analysis: lines.join('\n'), qc, model: result.model };
+}
+
+// ─────────────────────────────── تفريغ الصوت ───────────────────────────────
+async function transcribeAudio(filePath, sender, repName, customerName, accountId = null, mimeType = 'audio/ogg') {
+  const fs = require('fs');
+  if (!fs.existsSync(filePath)) return { success: false, error: 'ملف الصوت غير موجود' };
 
   const audioData = (await fs.promises.readFile(filePath)).toString('base64');
-  const senderLabel = sender === 'sales'
-    ? `ممثل المبيعات (${repName})`
-    : `العميل (${customerName})`;
-
+  const senderLabel = sender === 'sales' ? `ممثل المبيعات (${repName})` : `العميل (${customerName})`;
   const prompt = `استمع إلى التسجيل الصوتي من ${senderLabel}. أخرج النتيجة بهذا التنسيق فقط:
 <TRANSCRIPT>
-التفريغ النصي الكامل والدقيق باللغة المنطوقة، دون تلخيص. إذا تعذر فهم جزء فاكتب [غير واضح].
+التفريغ النصي الكامل والدقيق بنفس اللهجة المنطوقة (غالبًا عامية مصرية) كلمة بكلمة، بدون تلخيص أو تصحيح أو ترجمة. اكتب الأرقام والأسعار والنسب كأرقام (مثل 5000 جنيه، 85%). أسماء الجامعات والتخصصات والمنح اكتبها كما نُطقت. لو في أكتر من متحدث افصل بينهم بسطر جديد. إذا تعذر فهم جزء فاكتب [غير واضح] ولا تخمّن.
 </TRANSCRIPT>
 <TONE>
 وصف قصير للنبرة المسموعة فقط، مثل: هادئ وواثق، متردد، مستعجل، منزعج، محايد، أو غير واضح. لا تستنتج شخصية المتحدث أو نيته أو جودة أداء المبيعات.
 </TONE>
 <CONTENT_CLASSIFICATION>
-اكتب «مسيء» إذا احتوى التفريغ بوضوح على شتيمة أو إهانة مباشرة أو تهديد، أو عبارة مباشرة عن قتل/إيذاء أشخاص. اكتب «غير مسيء» إذا لم يظهر ذلك، و«غير محسوم» إذا كان الصوت أو التفريغ غير واضح. لا تصنّف الاعتراض أو الاختلاف أو ارتفاع الصوت وحده كإساءة، ولا تحكم على جدية التهديد أو نية المتحدث.
+اكتب «مسيء» إذا احتوى التفريغ بوضوح على شتيمة أو إهانة مباشرة أو تهديد. اكتب «غير مسيء» إذا لم يظهر ذلك، و«غير محسوم» إذا كان الصوت أو التفريغ غير واضح. لا تصنّف الاعتراض أو الاختلاف أو ارتفاع الصوت وحده كإساءة.
 </CONTENT_CLASSIFICATION>`;
 
-  // نستخدم CANDIDATE_MODELS لأنها تدعم multimodal
-  for (const model of CANDIDATE_MODELS) {
-    try {
-      console.log(`[Gemini] Transcribing audio with ${model}...`);
-      const response = await ai.models.generateContent({
-        model,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: prompt },
-              {
-                inlineData: {
-                  mimeType: 'audio/ogg',
-                  data: audioData,
-                },
-              },
-            ],
-          },
-        ],
-      });
-      await recordUsage(response, { callType: 'audio_transcription', model, accountId, audioInput: true });
-
+  const result = await callWithFallback({
+    task: 'audio', callType: 'audio_transcription', accountId, audioInput: true, thinking: 'light',
+    buildRequest: () => ({
+      contents: [{ role: 'user', parts: [{ text: prompt }, { inlineData: { mimeType: String(mimeType || 'audio/ogg').split(';')[0].trim() || 'audio/ogg', data: audioData } }] }],
+      config: { maxOutputTokens: 6000 }
+    }),
+    parse: response => {
       const fullText = response.text || '';
+      if (!fullText.trim()) throw new Error('تفريغ صوتي فارغ');
       const transcriptMatch = fullText.match(/<TRANSCRIPT>\s*([\s\S]*?)\s*<\/TRANSCRIPT>/i);
       const toneMatch = fullText.match(/<TONE>\s*([\s\S]*?)\s*<\/TONE>/i);
       const contentMatch = fullText.match(/<CONTENT_CLASSIFICATION>\s*([\s\S]*?)\s*<\/CONTENT_CLASSIFICATION>/i);
       const transcriptFallback = fullText.replace(/<(?:TONE|CONTENT_CLASSIFICATION)>[\s\S]*?<\/(?:TONE|CONTENT_CLASSIFICATION)>/ig, '').trim();
       const classification = contentMatch ? contentMatch[1].trim() : 'غير محسوم';
       const toneAnalysis = [toneMatch ? toneMatch[1].trim() : '', `تصنيف المحتوى: ${classification}`].filter(Boolean).join('\n');
-
-      return {
-        success:      true,
-        transcript:   (transcriptMatch ? transcriptMatch[1] : transcriptFallback).trim(),
-        toneAnalysis: toneAnalysis || null,
-        rawResponse:  fullText,
-        model,
-      };
-    } catch (err) {
-      await recordUsage(null, { callType: 'audio_transcription', model, accountId, status: 'failed', error: err, audioInput: true });
-      const msg = err.message || '';
-      // انتقل مباشرة إلى الموديل الاحتياطي لتقليل انتظار تفريغ الصوت.
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        console.warn(`[Gemini] Quota hit on ${model} — trying the next model immediately...`);
-      } else if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
-        console.warn(`[Gemini] ${model} unavailable — trying the next model immediately...`);
-      } else {
-        console.warn(`[Gemini] Audio model ${model} failed: ${msg.slice(0, 120)}`);
-      }
+      return { transcript: (transcriptMatch ? transcriptMatch[1] : transcriptFallback).trim(), toneAnalysis: toneAnalysis || null, rawResponse: fullText };
     }
-  }
-
-  return { success: false, error: 'تعذر تحليل الصوت بواسطة الموديلات المتاحة' };
+  });
+  if (result.success === false) return { success: false, error: result.error || 'تعذر تحليل الصوت بواسطة الموديلات المتاحة' };
+  return { success: true, ...result };
 }
 
-/**
- * اختبار الاتصال بـ Gemini API.
- */
+/** اختبار الاتصال بـ Gemini API — يعرض الموديل المستخدم وحالة الموديلات. */
 async function testConnection() {
-  for (const model of CANDIDATE_MODELS) {
-    try {
-      const response = await ai.models.generateContent({
-        model: model,
-        contents: 'قل "مرحباً! اتصال Gemini يعمل بنجاح." فقط.',
-      });
-      await recordUsage(response, { callType: 'connection_test', model });
-      return { success: true, message: `${response.text.trim()} (الموديل: ${model})`, model };
-    } catch (error) {
-      await recordUsage(null, { callType: 'connection_test', model, status: 'failed', error });
-      console.warn(`[Gemini] Test with ${model} failed, trying next...`);
-    }
-  }
-
-  return { success: false, message: 'تعذر الاتصال بجميع الموديلات' };
+  const result = await callWithFallback({
+    task: 'test', callType: 'connection_test', thinking: 'light',
+    buildRequest: () => ({ contents: 'قل "مرحباً! اتصال Gemini يعمل بنجاح." فقط.', config: { maxOutputTokens: 50 } }),
+    parse: response => ({ text: String(response.text || '').trim() })
+  });
+  if (result.success === false) return { success: false, message: result.error || 'تعذر الاتصال بجميع الموديلات' };
+  return { success: true, message: `${result.text} (الموديل: ${result.model})`, model: result.model, models: getModelStatus() };
 }
 
-/**
- * توليد أو تحديث بريف الطالب الدائم (Permanent Student Brief Dossier)
- */
-async function generateCustomerBrief({ customerName, customerPhone, messages, existingBrief = '' }) {
-  const formattedChat = (messages || [])
-    .slice(-80)
-    .map(m => {
-      const senderLabel = m.sender === 'sales' ? `${m.accountName || m.account_name || 'السيلز'}` : (customerName || 'الطالب');
-      const time = m.displayTime || m.display_time || '';
-      const text = m.type === 'audio' ? `[تسجيل صوتي: ${m.transcript || 'بدون تفريغ'}]` : (m.text || '');
-      return `[${time}] ${senderLabel}: ${text}`;
-    })
-    .join('\n');
-
-  const prompt = `
-أنت خبير استشارات وتسجيل جامعي ومسؤول CRM في مؤسسة "خطوة" للدراسة بالخارج.
-المهمة: كتابة/تحديث "ملخص ملف الطالب (Student Dossier Brief)" بشكل شديد الدقة والتركيز والوضوح.
-
-بيانات الطالب الحالية:
-- اسم الطالب: ${customerName || 'غير محدد'}
-- رقم الهاتف: ${customerPhone || 'غير محدد'}
-
-${existingBrief ? `## الملف والبريف السابق للطالب:\n${existingBrief}\n\nيرجى البناء على الملف السابق والاحتفاظ بالمعلومات الهامة ودمج أي مستجدات أو تطورات جديدة ظهرت في المحادثة الحديثة.` : 'هذا أول بريف يتم توليده لهذا الطالب.'}
-
-## سجل الرسائل والمحادثات:
-${formattedChat || 'لا توجد رسائل مسجلة.'}
-
-المطلوب إخراج بريف منظم ومختصر باللغة العربية (بدون أي مقدمات ترحيبية أو كلام تمهيدي):
-• 🎓 التخصص والوجهة المطلوبة: (الجامعة، البلد، التخصص)
-• 💰 الميزانية والمصروفات: (إن ذُكرت)
-• 📑 موقف الأوراق والشهادات: (ما أرسله وما ينقصه)
-• 💬 آخر مستجدات وموقف التواصل: (ملخص آخر اتفاق أو سؤال وما توصلوا إليه)
-• 🎯 تقييم جدية العميل والخطوة التالية: (ليد ساخن / متابعة / متردد / مجهز أوراق / مستبعد، مع التوصية للخطوة القادمة)
-`;
-
-  for (const model of CANDIDATE_MODELS) {
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: { maxOutputTokens: 900 }
-      });
-      await recordUsage(response, { callType: 'customer_brief', model });
-      const brief = (response.text || '').trim();
-      return { success: true, brief, model };
-    } catch (error) {
-      console.warn(`[Gemini] Brief generation failed with ${model}:`, error.message);
-      await recordUsage(null, { callType: 'customer_brief', model, status: 'failed', error });
-    }
-  }
-
-  return { success: false, error: 'تعذر توليد بريف الطالب عبر نماذج الذكاء الاصطناعي المتاحة' };
+/** حالة كل موديل (للمراقبة): متاح أم في فترة راحة ولمدة كام ثانية. */
+function getModelStatus() {
+  const now = Date.now();
+  const all = [...new Set(Object.values(TASK_MODELS).flat())];
+  return all.map(name => {
+    const real = resolveModelName(name) || name;
+    const until = cooldownUntil.get(real) || 0;
+    return { model: name, resolved: real, available: until <= now, cooldownSeconds: until > now ? Math.ceil((until - now) / 1000) : 0 };
+  });
 }
 
 module.exports = {
@@ -492,6 +663,7 @@ module.exports = {
   analyzeSingleChat,
   generateCustomerBrief,
   transcribeAudio,
-  testConnection
+  testConnection,
+  getModelStatus,
+  PLAYBOOK_VERSION
 };
-

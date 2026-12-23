@@ -2,3 +2,5 @@ node_modules
 whatsi_messages.db
 audio_messages
 .env
+# بيانات حساب الاختبار المحلي
+scripts/.local-test-credentials

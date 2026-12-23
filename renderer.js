@@ -829,7 +829,8 @@ function renderMarkdownTables(text) {
   const isSeparator = line => isPipeRow(line) && cellsFrom(line).every(cell => /^:?-{3,}:?$/.test(cell));
   for (let index = 0; index < lines.length;) {
     if (!isPipeRow(lines[index]) || index + 1 >= lines.length || !isSeparator(lines[index + 1])) {
-      rendered.push(lines[index++]);
+      // كل نص خارج الجداول يُهرَّب: محتوى التقرير مقتبس من رسائل العملاء وقد يحتوي HTML ضار.
+      rendered.push(escapeHtml(lines[index++]));
       continue;
     }
     const headers = cellsFrom(lines[index]);
@@ -847,8 +848,17 @@ function renderMarkdownTables(text) {
   return rendered.join('\n');
 }
 
+const QC_VIOLATION_TITLES = {
+  V01: 'بيع قبل الفهم', V02: 'استجواب أو مقاطعة', V03: 'مهاجمة مكاتب أخرى أو السخرية', V04: 'جدال لإثبات خطأ العميل',
+  V05: 'وعود غير دقيقة أو مبالغة', V06: 'ضغط للإغلاق', V07: 'إنهاء بدون خطوة تالية', V08: 'متابعة بلا قيمة',
+  V09: 'تجاهل صاحب القرار', V10: 'التعامل مع العميل كـ CRM', V11: 'إغراق بالتفاصيل', V12: 'عدم شفافية في الفلوس أو العقد',
+  V13: 'عرض نظام ملغي (منحة جزئية/دفع سنوي)', V14: 'تجاهل سؤال صريح', V15: 'أسلوب غير مهني',
+  V16: 'خطأ في الباقة أو السعر', V17: 'معلومة خاطئة عن المنحة'
+};
+
 function formatMarkdown(text) {
   if (!text) return '';
+  text = String(text).replace(/\(?\b(V\d{2})\b\)?\s*[:：-]?\s*/g, (m, code) => QC_VIOLATION_TITLES[code] ? `«${QC_VIOLATION_TITLES[code]}» ` : m);
 
   return renderMarkdownTables(text)
     // العناوين
@@ -862,7 +872,7 @@ function formatMarkdown(text) {
     // النص المائل
     .replace(/\*(.+?)\*/g, '<em>$1</em>')
     // اقتباسات الأدلة من المحادثات
-    .replace(/^> ?(.+)$/gm, '<blockquote class="report-quote">$1</blockquote>')
+    .replace(/^&gt; ?(.+)$/gm, '<blockquote class="report-quote">$1</blockquote>')
     // القوائم
     .replace(/^[*-] (.+)$/gm, '<li class="report-bullet">$1</li>')
     .replace(/^(\d+)\. (.+)$/gm, '<li class="numbered"><span class="num">$1.</span> $2</li>')
@@ -1125,3 +1135,35 @@ window.exportCsvLeads = function() {
 // ===== Run =====
 init();
 
+
+
+// ===== سحب السجل القديم (كل الرسايل والفويسات) للحساب المفتوح =====
+const historyProgressByAccount = new Map();
+function renderHistoryProgress() {
+  const el = document.getElementById('history-backfill-status');
+  if (!el) return;
+  el.innerHTML = [...historyProgressByAccount.values()].map(p => {
+    const name = p.accountName || p.accountId;
+    if (p.status === 'running') return `⏳ ${name}: ${p.done || 0}/${p.total || 0} شات · ${p.messages || 0} رسالة قديمة`;
+    if (p.status === 'done') return `✅ ${name}: اتسحب السجل (${p.total || 0} شات)`;
+    if (p.status === 'unavailable') return `⚠️ ${name}: نسخة واتساب مش بتسمح بالسحب`;
+    if (p.status === 'error') return `❌ ${name}: ${p.error || 'خطأ'}`;
+    return '';
+  }).filter(Boolean).join('<br>');
+}
+ipcRenderer.on('history-backfill-progress', (_e, progress) => {
+  if (!progress || !progress.accountId) return;
+  historyProgressByAccount.set(progress.accountId, progress);
+  renderHistoryProgress();
+  if (progress.status === 'done') showToast(`اتسحب السجل القديم لـ ${progress.accountName || progress.accountId}`, 'success');
+});
+window.requestHistoryBackfill = function requestHistoryBackfill() {
+  const webview = activeAccountId ? document.getElementById(`webview-${activeAccountId}`) : document.querySelector('webview.active');
+  if (!webview) { showToast('افتح حساب واتساب الأول', 'error'); return; }
+  try {
+    ipcRenderer.send('request-history-backfill', { webContentsId: webview.getWebContentsId() });
+    showToast('بدأ سحب السجل القديم للحساب ده — ممكن ياخد وقت حسب عدد الشاتات', 'info');
+  } catch (err) {
+    showToast('تعذر البدء: ' + err.message, 'error');
+  }
+};

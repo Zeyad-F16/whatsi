@@ -9,6 +9,9 @@ const DATA_RETENTION_MS = DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const RETENTION_INTERVAL = `${DATA_RETENTION_DAYS} days`;
 const RETENTION_SQL_INTERVAL = Prisma.raw(`INTERVAL '${DATA_RETENTION_DAYS} days'`);
 const RETENTION_PLUS_1_SQL = Prisma.raw(`INTERVAL '${DATA_RETENTION_DAYS + 1} days'`);
+// "آخر 7 أيام" = 7 أيام فعلًا (أو أقل لو مدة الاحتفاظ أقصر)، وليست كل مدة الاحتفاظ.
+const LAST7_MS = Math.min(7, DATA_RETENTION_DAYS) * 24 * 60 * 60 * 1000;
+const { PLAYBOOK_VERSION } = require('./sales-playbook');
 let audioTimestampCutoff = new Date(Date.now() - 5 * 60 * 1000);
 
 function setAudioTimestampCutoff(timestampSeconds) {
@@ -112,6 +115,18 @@ async function initialize() {
   `);
   await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_customer_profiles_phone ON customer_profiles (customer_phone)`);
   await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_customer_profiles_updated_at ON customer_profiles (updated_at)`);
+  // أعمدة تقييم QC لكل شات (نظام المنحة الممولة بالكامل)
+  await p.$executeRaw(Prisma.sql`
+    ALTER TABLE customer_profiles
+      ADD COLUMN IF NOT EXISTS account_id TEXT,
+      ADD COLUMN IF NOT EXISTS qc_score INT,
+      ADD COLUMN IF NOT EXISTS qc_payload JSONB,
+      ADD COLUMN IF NOT EXISTS qc_evaluated_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS qc_source_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS playbook_version VARCHAR(40)
+  `);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_customer_profiles_qc ON customer_profiles (qc_evaluated_at DESC)`);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_audio_timestamp ON audio_messages (timestamp)`);
 
   // Indexes لتسريع استعلامات حساب الـ unread_count الفعلي
   await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_time ON messages (chat_id, sender, timestamp DESC)`);
@@ -123,7 +138,8 @@ async function initialize() {
 }
 
 const ALL_ACCOUNTS_KEY = '__all__';
-const REPORT_PROMPT_VERSION = 'daily-report-v14-followup-evidence';
+// إصدار المرجع يُخزَّن مع كل تقرير للتوثيق فقط؛ التقارير القديمة لا يُعاد توليدها تلقائيًا.
+const REPORT_PROMPT_VERSION = `daily-report-v15-${PLAYBOOK_VERSION}`;
 
 function normalizeReportPeriod(period) {
   return ['last48h', 'last7days'].includes(period) ? period : 'today';
@@ -197,25 +213,12 @@ async function getCachedDailyReport(accountId, date, sourceVersion, period = 'to
 async function storeDailyReportCache(accountId, date, sourceVersion, payload, period = 'today') {
   const p = getPrisma();
   const key = reportRevisionKey(accountId, period);
-  const globalKey = reportRevisionKey(null, period);
-  // حفظ الـ cache فقط إذا لم يتغيّر الإصدار منذ بدء التوليد
+  // نحفظ دائمًا: processedManifest داخل الـ payload يحدد بدقة الرسائل التي حُللت، والرسائل التي وصلت
+  // أثناء التوليد ستظهر كـ "جديدة" في الطلب التالي وتُحلل كملحق. شرط الإصدار القديم كان يمنع الحفظ
+  // طوال ساعات العمل فيدفع كل طلب ثمن تحليل اليوم بالكامل.
   await p.$executeRaw(Prisma.sql`
-    WITH args AS (
-      SELECT
-        ${key}::text AS account_key,
-        ${date}::varchar(10) AS report_date,
-        ${sourceVersion}::varchar(80) AS source_version,
-        ${REPORT_PROMPT_VERSION}::varchar(80) AS prompt_version,
-        ${JSON.stringify(payload)}::jsonb AS payload,
-        ${key}::text AS scoped_key,
-        ${globalKey}::text AS global_key
-    )
     INSERT INTO daily_report_cache (account_key, report_date, source_version, prompt_version, payload, generated_at)
-    SELECT args.account_key, args.report_date, args.source_version, args.prompt_version, args.payload, NOW() FROM args
-    WHERE args.source_version =
-      COALESCE((SELECT version FROM daily_report_revisions WHERE account_key = args.scoped_key AND report_date = args.report_date), 0)::text
-      || ':' ||
-      COALESCE((SELECT version FROM daily_report_revisions WHERE account_key = args.global_key AND report_date = args.report_date), 0)::text
+    VALUES (${key}, ${date}, ${sourceVersion}, ${REPORT_PROMPT_VERSION}, ${JSON.stringify(payload)}::jsonb, NOW())
     ON CONFLICT (account_key, report_date)
     DO UPDATE SET
       source_version = EXCLUDED.source_version,
@@ -248,10 +251,17 @@ async function close() {
   if (prisma) { const p = prisma; prisma = null; await p.$disconnect(); }
 }
 
+// بداية الشهر الحالي بتوقيت القاهرة
+function getCairoMonthStart(now = new Date()) {
+  const today = getLocalDateString(now);
+  return getCairoDateRange(`${today.slice(0, 7)}-01`)[0];
+}
+
 function getReportRange(period = 'today', date = null) {
+  if (period === 'thisMonth') return [getCairoMonthStart(), new Date().toISOString()];
   if (period === 'last7days') {
     const end = new Date();
-    return [new Date(end.getTime() - DATA_RETENTION_MS).toISOString(), end.toISOString()];
+    return [new Date(end.getTime() - LAST7_MS).toISOString(), end.toISOString()];
   }
   if (normalizeReportPeriod(period) === 'last48h') {
     const end = new Date();
@@ -353,7 +363,13 @@ async function backfillCustomerContactHistory() {
 }
 
 // ─── حفظ الرسائل ─────────────────────────────────────────────────────────────
+// جروبات وبرودكاست وقنوات مش شاتات طلاب: متتسجلش ومتتقيّمش أبدًا.
+function isNonCustomerChatId(chatId) {
+  return typeof chatId === 'string' && /(?:@g\.us|@broadcast|@newsletter)$/i.test(chatId.trim());
+}
+
 async function saveMessage(data) {
+  if (isNonCustomerChatId(data && data.chatId)) return null;
   if (!isWithinRetention(data.timestamp || new Date())) return null;
   const p = getPrisma();
 
@@ -438,6 +454,7 @@ async function updateCustomerPhoneForChat(accountId, chatId, customerPhone) {
 
 // ─── رسائل صوتية ─────────────────────────────────────────────────────────────
 async function captureAudio(data) {
+  if (isNonCustomerChatId(data && data.chatId)) return { id: null, inserted: false, ignored: true };
   if (!isWithinRetention(data.timestamp || new Date())) return { id: null, inserted: false, ignored: true };
   const allowTranscription = Date.parse(data.timestamp || new Date()) >= audioTimestampCutoff.getTime();
   const p = getPrisma();
@@ -450,7 +467,9 @@ async function captureAudio(data) {
     const chatId = data.chatId || null;
     const messageId = data.messageId || null;
     const sender = ['sales', 'customer'].includes(data.sender) ? data.sender : 'customer';
-    const durationSec = data.durationSec || null;
+    // واتساب بيبعت المدة كنص ("6") والعمود رقم؛ من غير التحويل ده كل الفويسات كانت بتفشل في الحفظ.
+    const parsedDuration = Math.round(Number(data.durationSec));
+    const durationSec = Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : null;
     const timestamp = new Date(data.timestamp || new Date().toISOString());
     const displayTime = data.displayTime || '';
 
@@ -482,6 +501,9 @@ async function captureAudio(data) {
       audioId = existing && existing.id;
     }
     if (!audioId) throw new Error('تعذر حفظ سجل الرسالة الصوتية');
+    if (!inserted && durationSec) {
+      await tx.$executeRaw(Prisma.sql`UPDATE audio_messages SET duration_sec = ${durationSec} WHERE id = ${audioId} AND duration_sec IS NULL`);
+    }
 
     if (inserted) {
       await registerCustomerContact(tx, { accountId, customerPhone, chatId, timestamp: timestamp.toISOString() });
@@ -498,7 +520,10 @@ async function captureAudio(data) {
           fileLength: data.fileLength || 0, mimetype: data.mimetype || '', buffer: data.buffer || null,
           sender, accountId, accountName, customerName
         })}::jsonb)
-        ON CONFLICT (job_id) DO NOTHING
+        ON CONFLICT (job_id) DO UPDATE SET payload = EXCLUDED.payload, published_at = NULL
+        WHERE audio_job_outbox.payload = '{}'::jsonb
+          AND EXISTS (SELECT 1 FROM audio_messages a WHERE a.id = audio_job_outbox.audio_id AND a.transcript IS NULL
+                      AND COALESCE(a.tone_analysis, '') NOT LIKE 'تعذر التفريغ%')
       `);
     }
 
@@ -554,15 +579,40 @@ async function completeAudioJob(audioId) {
   `);
 }
 
-async function markAudioJobForRetry(audioId) {
+/**
+ * إعادة جدولة فويس فشل. بعد maxRounds جولة (كل جولة فيها كذا محاولة) نوقف ونسجل السبب
+ * بدل ما يفضل يتعاد للأبد ويستهلك Gemini وواتساب.
+ */
+async function markAudioJobForRetry(audioId, maxRounds = null, reason = '') {
+  if (maxRounds) {
+    const [row] = await getPrisma().$queryRaw(Prisma.sql`
+      UPDATE audio_job_outbox
+      SET payload = jsonb_set(payload, '{retryRound}', to_jsonb(COALESCE((payload->>'retryRound')::int, 0) + 1))
+      WHERE audio_id = ${BigInt(audioId)} AND payload <> '{}'::jsonb
+      RETURNING (payload->>'retryRound')::int AS round
+    `);
+    if (row && row.round >= maxRounds) return markAudioJobFailed(audioId, reason);
+  }
   await getPrisma().$executeRaw(Prisma.sql`
     UPDATE audio_job_outbox SET published_at = NULL WHERE audio_id = ${BigInt(audioId)}
   `);
 }
 
+async function markAudioJobFailed(audioId, reason = '') {
+  await getPrisma().$transaction([
+    getPrisma().$executeRaw(Prisma.sql`
+      UPDATE audio_job_outbox SET payload = '{}'::jsonb, published_at = NOW() WHERE audio_id = ${BigInt(audioId)}
+    `),
+    getPrisma().$executeRaw(Prisma.sql`
+      UPDATE audio_messages SET tone_analysis = ${'تعذر التفريغ: ' + String(reason || 'سبب غير معروف').slice(0, 200)}
+      WHERE id = ${BigInt(audioId)} AND transcript IS NULL
+    `)
+  ]);
+}
+
 async function getAudioJobState(id) {
   const rows = await getPrisma().$queryRaw(Prisma.sql`
-    SELECT file_path, transcript, timestamp FROM audio_messages
+    SELECT file_path, transcript, timestamp, message_id, account_id FROM audio_messages
     WHERE id = ${BigInt(id)}
       AND timestamp >= ${audioTimestampCutoff}
       AND ${Prisma.raw(retentionSql())}
@@ -593,9 +643,13 @@ async function updateAudioTranscript(id, transcript, toneAnalysis) {
     const [updated] = await tx.$queryRaw(Prisma.sql`
       UPDATE audio_messages SET transcript = ${transcript || ''}, tone_analysis = ${toneAnalysis || ''}
       WHERE id = ${BigInt(id)} AND ${Prisma.raw(retentionSql())}
-      RETURNING account_id, timestamp
+      RETURNING account_id, timestamp, chat_id
     `);
     if (updated) await bumpDailyReportRevision(tx, updated.account_id, getLocalDateString(new Date(updated.timestamp)));
+    // الفويس اتفرّغ بعد تقييم الشات → نعلّم الشات إنه محتاج يتقيّم تاني عشان الفويس يدخل في الحكم.
+    if (updated && updated.chat_id) {
+      await tx.$executeRaw(Prisma.sql`UPDATE customer_profiles SET qc_source_at = NULL WHERE chat_id = ${updated.chat_id}`);
+    }
   });
 }
 
@@ -766,6 +820,18 @@ async function getTodayMessages(accountId = null, date = null, period = 'today')
     `);
   }
   return rows.map(row => ({ ...row, display_time: formatCairoTime(new Date(row.timestamp)) }));
+}
+
+// اسم الطالب "الحقيقي": واتساب أحيانًا بيحط معرّف الشات الداخلي (LID) أو الرقم مكان الاسم.
+// لو الاسم مجرد أرقام نعتبره مش اسم.
+function realCustomerName(name, chatId = '') {
+  const value = String(name || '').trim();
+  if (!value) return '';
+  const digits = value.replace(/[\s+\-()]/g, '');
+  if (/^\d{6,}$/.test(digits)) return '';
+  const lid = String(chatId || '').split('@')[0];
+  if (lid && value.replace(/\D/g, '') === lid) return '';
+  return value;
 }
 
 function formatPhoneNumber(raw) {
@@ -1069,11 +1135,18 @@ async function purgeExpiredData() {
 
 async function recordSalesChatSeen(accountId, chatId, unreadCount = 0, seenAt = new Date().toISOString()) {
   if (!accountId || !chatId) return;
+  // seen_at يتحرك فقط لما السيلز يفتح الشات فعلًا (unread = 0). زيادة العداد عند وصول رسالة جديدة
+  // كانت تُسجَّل كـ "قراءة" فيظهر كل شيء مقروءًا دائمًا.
+  const unread = Math.max(0, Number(unreadCount) || 0);
+  const seenTime = new Date(seenAt);
+  const effectiveSeen = Number.isFinite(seenTime.getTime()) ? new Date(Math.min(seenTime.getTime(), Date.now())) : new Date();
   await getPrisma().$executeRaw(Prisma.sql`
     INSERT INTO sales_chat_seen (account_id, chat_id, seen_at, unread_count)
-    VALUES (${accountId}, ${chatId}, ${new Date(seenAt)}, ${unreadCount})
+    VALUES (${accountId}, ${chatId}, ${unread === 0 ? effectiveSeen : new Date(0)}, ${unread})
     ON CONFLICT (account_id, chat_id)
-    DO UPDATE SET seen_at = EXCLUDED.seen_at, unread_count = EXCLUDED.unread_count
+    DO UPDATE SET
+      seen_at = CASE WHEN EXCLUDED.unread_count = 0 THEN GREATEST(sales_chat_seen.seen_at, EXCLUDED.seen_at) ELSE sales_chat_seen.seen_at END,
+      unread_count = EXCLUDED.unread_count
   `);
 }
 
@@ -1081,7 +1154,8 @@ async function getCustomerProfile(chatId) {
   if (!chatId) return null;
   const rows = await getPrisma().$queryRaw(Prisma.sql`
     SELECT chat_id, customer_phone, customer_name, first_account_name, last_account_name,
-           first_contact_at, last_contact_at, brief, status, updated_at
+           first_contact_at, last_contact_at, brief, status, updated_at,
+           account_id, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version
     FROM customer_profiles WHERE chat_id = ${chatId}
   `);
   return rows[0] || null;
@@ -1108,9 +1182,200 @@ async function saveCustomerProfile({ chatId, customerPhone, customerName, firstA
   return rows[0] || null;
 }
 
+/** حفظ تقييم QC للشات (مرتبط بملف الطالب). qcSourceAt = توقيت آخر رسالة شملها التقييم. */
+async function saveChatQc({ chatId, accountId, qc, qcSourceAt }) {
+  if (!chatId || !qc) return null;
+  const score = qc.evidenceStatus === 'insufficient' ? null : Math.max(0, Math.min(100, Math.round(Number(qc.overallScore) || 0)));
+  const rows = await getPrisma().$queryRaw(Prisma.sql`
+    UPDATE customer_profiles SET
+      account_id = COALESCE(${accountId || null}, account_id),
+      qc_score = ${score},
+      qc_payload = ${JSON.stringify(qc)}::jsonb,
+      qc_evaluated_at = NOW(),
+      qc_source_at = ${qcSourceAt ? new Date(qcSourceAt) : null},
+      playbook_version = ${PLAYBOOK_VERSION}
+    WHERE chat_id = ${chatId}
+    RETURNING chat_id, qc_score, qc_evaluated_at
+  `);
+  return rows[0] || null;
+}
+
+/**
+ * الشاتات التي تحتاج تقييم QC: فيها رسائل بعد آخر تقييم، أو تقييمها بمرجع قديم.
+ * يرجع chat_id + الحساب + توقيت آخر رسالة، مرتبة بالأحدث، بحد أقصى limit (لحماية السيرفر والتكلفة).
+ */
+async function getChatsNeedingQc({ since, limit = 200 } = {}) {
+  const sinceDate = since ? new Date(since) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return await getPrisma().$queryRaw(Prisma.sql`
+    WITH recent AS (
+      SELECT chat_id, account_id, MAX(timestamp) AS last_at FROM (
+        SELECT chat_id, account_id, timestamp FROM messages WHERE timestamp >= ${sinceDate} AND chat_id IS NOT NULL
+        UNION ALL
+        SELECT chat_id, account_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND chat_id IS NOT NULL
+      ) activity
+      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter'
+      GROUP BY chat_id, account_id
+    )
+    SELECT r.chat_id, r.account_id, r.last_at
+    FROM recent r
+    LEFT JOIN customer_profiles cp ON cp.chat_id = r.chat_id
+    WHERE (cp.chat_id IS NULL OR cp.qc_source_at IS NULL OR cp.qc_source_at < r.last_at
+      -- تقييمات قديمة من قبل إضافة حالة الصفقة → تتقيّم تاني
+      OR (cp.qc_payload IS NOT NULL AND (cp.qc_payload->'deal' IS NULL OR cp.qc_payload->'conduct' IS NULL)))
+      -- استنى تفريغ الفويسات الحديثة (آخر ساعتين) قبل التقييم، عشان الحكم يكون على الكلام كله.
+      AND NOT EXISTS (
+        SELECT 1 FROM audio_messages a JOIN audio_job_outbox o ON o.audio_id = a.id
+        WHERE a.chat_id = r.chat_id AND a.transcript IS NULL AND o.payload <> '{}'::jsonb
+          AND a.timestamp >= NOW() - INTERVAL '2 hours'
+      )
+    ORDER BY r.last_at DESC
+    LIMIT ${Math.max(1, Math.min(1000, Number(limit) || 200))}
+  `);
+}
+
+/** ملخص QC لكل سيلز في فترة: متوسط الدرجات، توزيع المراحل، وأكثر المخالفات تكرارًا. */
+async function getQcSummary({ since, accountIds = null } = {}) {
+  const sinceDate = since ? new Date(since) : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND cp.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  const rows = await getPrisma().$queryRaw(Prisma.sql`
+    SELECT cp.chat_id, cp.account_id, cp.last_account_name, cp.customer_name, cp.customer_phone,
+           cp.qc_score, cp.qc_payload, cp.qc_evaluated_at
+    FROM customer_profiles cp
+    WHERE cp.qc_evaluated_at >= ${sinceDate} AND cp.qc_payload IS NOT NULL ${accountFilter}
+    ORDER BY cp.qc_evaluated_at DESC
+    LIMIT 2000
+  `);
+  const byAccount = {};
+  for (const row of rows) {
+    const id = row.account_id || row.last_account_name || 'unknown';
+    const acc = byAccount[id] || (byAccount[id] = { accountId: id, accountName: row.last_account_name || id, chats: 0, scored: 0, scoreSum: 0, violations: {}, stages: {}, noNextStep: 0, lowestChats: [], packages: {}, wrongPrices: 0, unanswered: 0 });
+    const qc = row.qc_payload || {};
+    acc.chats++;
+    if (row.qc_score !== null && row.qc_score !== undefined) { acc.scored++; acc.scoreSum += row.qc_score; }
+    for (const v of qc.violations || []) acc.violations[v.code] = (acc.violations[v.code] || 0) + 1;
+    acc.stages[qc.journeyStage || 0] = (acc.stages[qc.journeyStage || 0] || 0) + 1;
+    if (qc.evidenceStatus !== 'insufficient' && !(qc.nextStep && qc.nextStep.defined)) acc.noNextStep++;
+    if (qc.packageDiscussed && !['none', 'unclear'].includes(qc.packageDiscussed)) acc.packages[qc.packageDiscussed] = (acc.packages[qc.packageDiscussed] || 0) + 1;
+    if (qc.priceCorrect === false) acc.wrongPrices++;
+    acc.unanswered += (qc.unansweredQuestions || []).filter(q => q.status !== 'answered').length;
+    if (row.qc_score !== null && row.qc_score !== undefined) acc.lowestChats.push({ chatId: row.chat_id, customer: row.customer_name || row.customer_phone, score: row.qc_score, summary: qc.summary || '' });
+  }
+  return Object.values(byAccount).map(acc => ({
+    ...acc,
+    averageScore: acc.scored ? Math.round(acc.scoreSum / acc.scored) : null,
+    lowestChats: acc.lowestChats.sort((a, b) => a.score - b.score).slice(0, 5),
+    scoreSum: undefined
+  }));
+}
+
+/**
+ * كل الأسئلة اللي الطلاب سألوها والسيلز مجاوبش عليها صح، أو إجابتها مش موجودة في الـ Playbook.
+ * مستخرجة من تقييم QC المحفوظ لكل شات (بدون أي طلب لـ Gemini).
+ */
+async function getUnansweredQuestions({ since, accountIds = null, onlyMissingFromPlaybook = false, limit = 500 } = {}) {
+  const sinceDate = since ? new Date(since) : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND cp.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  const playbookFilter = onlyMissingFromPlaybook ? Prisma.sql`AND COALESCE((q.item->>'inPlaybook')::boolean, false) = false` : Prisma.sql``;
+  const rows = await getPrisma().$queryRaw(Prisma.sql`
+    SELECT cp.chat_id, cp.account_id, cp.last_account_name, cp.customer_name, cp.customer_phone, cp.qc_evaluated_at,
+           q.item->>'question' AS question, q.item->>'time' AS asked_time, q.item->>'askedBy' AS asked_by,
+           q.item->>'status' AS status, q.item->>'salesReply' AS sales_reply,
+           COALESCE((q.item->>'inPlaybook')::boolean, false) AS in_playbook, q.item->>'playbookAnswer' AS playbook_answer
+    FROM customer_profiles cp
+    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(cp.qc_payload->'unansweredQuestions', '[]'::jsonb)) AS q(item)
+    WHERE cp.qc_evaluated_at >= ${sinceDate} ${accountFilter} ${playbookFilter}
+    ORDER BY cp.qc_evaluated_at DESC
+    LIMIT ${Math.max(1, Math.min(2000, Number(limit) || 500))}
+  `);
+  return rows.map(row => ({
+    chatId: row.chat_id, accountId: row.account_id, accountName: row.last_account_name || row.account_id || '',
+    customer: realCustomerName(row.customer_name, row.chat_id) || formatPhoneNumber(row.customer_phone) || 'رقم غير معروف',
+    customerPhone: row.customer_phone && !String(row.chat_id || '').startsWith(String(row.customer_phone).replace(/\D/g, '') + '@lid') ? formatPhoneNumber(row.customer_phone) : '',
+    question: row.question, askedTime: row.asked_time || '', askedBy: row.asked_by || 'unknown',
+    status: row.status, salesReply: row.sales_reply || '', inPlaybook: row.in_playbook, playbookAnswer: row.playbook_answer || '',
+    evaluatedAt: row.qc_evaluated_at
+  }));
+}
+
+/** كل الشاتات اللي كان فيها نشاط في الفترة ومعاها تقييم QC — مصدر بطاقات التقرير الجديد. */
+async function getQcChats({ since, until = null, accountIds = null, limit = 1000 } = {}) {
+  const sinceDate = since ? new Date(since) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const untilDate = until ? new Date(until) : new Date(Date.now() + 60000);
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND cp.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  const rows = await getPrisma().$queryRaw(Prisma.sql`
+    WITH active AS (
+      SELECT chat_id, MAX(timestamp) AS last_at, COUNT(*)::int AS msgs FROM (
+        SELECT chat_id, timestamp FROM messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
+        UNION ALL
+        SELECT chat_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
+      ) x GROUP BY chat_id
+    )
+    SELECT cp.chat_id, cp.account_id, cp.last_account_name, cp.customer_name, cp.customer_phone,
+           cp.qc_score, cp.qc_payload, cp.qc_evaluated_at, a.last_at, a.msgs
+    FROM active a
+    JOIN customer_profiles cp ON cp.chat_id = a.chat_id
+    WHERE cp.qc_payload IS NOT NULL ${accountFilter}
+    ORDER BY cp.qc_score ASC NULLS LAST, a.last_at DESC
+    LIMIT ${Math.max(1, Math.min(5000, Number(limit) || 1000))}
+  `);
+  return rows.map(row => ({
+    chatId: row.chat_id, accountId: row.account_id, accountName: row.last_account_name || row.account_id || '',
+    customer: realCustomerName(row.customer_name, row.chat_id) || formatPhoneNumber(row.customer_phone) || 'رقم غير معروف',
+    customerPhone: row.customer_phone && !String(row.chat_id || '').startsWith(String(row.customer_phone).replace(/\D/g, '') + '@lid') ? formatPhoneNumber(row.customer_phone) : '',
+    score: row.qc_score === null || row.qc_score === undefined ? null : Number(row.qc_score),
+    qc: row.qc_payload || {}, lastAt: row.last_at, messagesInPeriod: Number(row.msgs) || 0
+  }));
+}
+
+/** عدد الشاتات النشطة في الفترة اللي لسه متقيّمتش أو اتغيرت بعد آخر تقييم. */
+async function countChatsPendingQc({ since, until = null, accountIds = null } = {}) {
+  const sinceDate = since ? new Date(since) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const untilDate = until ? new Date(until) : new Date(Date.now() + 60000);
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  const [row] = await getPrisma().$queryRaw(Prisma.sql`
+    WITH active AS (
+      SELECT chat_id, MAX(timestamp) AS last_at FROM (
+        SELECT chat_id, account_id, timestamp FROM messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
+        UNION ALL
+        SELECT chat_id, account_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
+      ) x
+      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter' ${accountFilter}
+      GROUP BY chat_id
+    )
+    SELECT COUNT(*)::int AS pending FROM active a
+    LEFT JOIN customer_profiles cp ON cp.chat_id = a.chat_id
+    WHERE cp.chat_id IS NULL OR cp.qc_source_at IS NULL OR cp.qc_source_at < a.last_at OR (cp.qc_payload IS NOT NULL AND (cp.qc_payload->'deal' IS NULL OR cp.qc_payload->'conduct' IS NULL))
+  `);
+  return Number(row?.pending) || 0;
+}
+
+/** صفوف تصدير كل الرسايل والفويسات (لتحليل خارجي في Excel). بتتقرا على دفعات عشان متتقلش على السيرفر. */
+async function exportMessagesCsvRows({ since = null, until = null, accountIds = null, afterTs = null, afterKey = '', limit = 5000 } = {}) {
+  const sinceDate = since ? new Date(since) : new Date(0);
+  const untilDate = until ? new Date(until) : new Date(Date.now() + 60000);
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  const cursor = afterTs ? Prisma.sql`AND (timestamp, k) > (${new Date(afterTs)}::timestamptz, ${afterKey})` : Prisma.sql``;
+  return await getPrisma().$queryRaw(Prisma.sql`
+    SELECT * FROM (
+      SELECT 't' || id AS k, account_id, account_name, customer_name, customer_phone, chat_id, sender,
+             'نص' AS kind, text AS content, NULL::int AS duration_sec, NULL::text AS tone, timestamp
+      FROM messages
+      UNION ALL
+      SELECT 'a' || id AS k, account_id, account_name, customer_name, customer_phone, chat_id, sender,
+             'فويس' AS kind, transcript AS content, duration_sec, tone_analysis AS tone, timestamp
+      FROM audio_messages
+    ) x
+    WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate}
+      AND chat_id IS NOT NULL AND chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter'
+      ${accountFilter} ${cursor}
+    ORDER BY timestamp, k
+    LIMIT ${Math.max(1, Math.min(20000, Number(limit) || 5000))}
+  `);
+}
+
 async function getActiveChatsForDate(dateStr) {
   const p = getPrisma();
-  const { start, end } = getCairoDateRange(dateStr);
+  const [start, end] = getCairoDateRange(dateStr);
   return await p.$queryRaw(Prisma.sql`
     SELECT DISTINCT chat_id, customer_name, customer_phone, account_name
     FROM (
@@ -1129,11 +1394,13 @@ module.exports = {
   completeAudioJob, markAudioJobForRetry, getAudioJobState, updateAudioFilePath, updateAudioTranscript,
   getAudioMessages, getCustomerNumbers, getTodayMessages,
   formatMessagesForGemini, buildReportInputManifest, getTodayStats, clearTodayMessages, purgeExpiredData,
-  getLocalDateString, getPool, formatPhoneNumber, updateCustomerPhoneForChat,
+  getLocalDateString, getPool, formatPhoneNumber, getCairoMonthStart, realCustomerName, isNonCustomerChatId, updateCustomerPhoneForChat,
   getDailyReportRevision, getCachedDailyReport, storeDailyReportCache,
   recordGeminiUsage, REPORT_PROMPT_VERSION, getLeadFollowupContacts, saveSalesDailyScores, getMonthlySalesScores,
   DATA_RETENTION_DAYS, DATA_RETENTION_MS,
   recordSalesChatSeen, getCustomerProfile, saveCustomerProfile, getActiveChatsForDate,
+  saveChatQc, getChatsNeedingQc, getQcSummary, getUnansweredQuestions, getQcChats, exportMessagesCsvRows, countChatsPendingQc, LAST7_MS,
+  markAudioJobFailed,
   // Prisma instance مباشر للاستخدام الداخلي إن احتجت
   getPrisma
 };
