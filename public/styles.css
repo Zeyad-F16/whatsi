@@ -2172,3 +2172,26 @@ button.qcx-kpi.active { border-color:var(--accent-teal); box-shadow:0 0 0 1px va
 .aud-problem span { color:#ff6b7d; font-weight:800; }
 .aud-quote { margin:6px 0 0; color:var(--text-secondary); font-size:.88rem; line-height:1.7; }
 .aud-better { margin:4px 0 0; color:#3ddc84; font-size:.88rem; line-height:1.7; }
+
+/* ─── المواعيد ─── */
+.action-btn.pdf-btn { background: linear-gradient(135deg, #0f766e, #0e7490); color: #fff; border: none; font-weight: 700; }
+.att-note { color: var(--text-secondary, #94a3b8); font-size: .82rem; margin: 0 0 12px; }
+.att-card { background: rgba(255,255,255,.02); border: 1px solid rgba(255,255,255,.07); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
+.att-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.att-head h4 { margin: 0 0 4px; font-size: 1.05rem; }
+.att-head small { color: var(--text-secondary, #94a3b8); }
+.att-kpis { display: flex; gap: 8px; flex-wrap: wrap; }
+.att-kpis span { background: rgba(255,255,255,.04); border-radius: 10px; padding: 6px 10px; font-size: .8rem; color: var(--text-secondary, #94a3b8); }
+.att-kpis span b { color: var(--text-primary, #e2e8f0); margin-inline-start: 4px; }
+.att-kpis span.bad b { color: #f87171; }
+.att-table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+.att-table th { text-align: right; color: var(--text-secondary, #94a3b8); font-weight: 600; padding: 8px; border-bottom: 1px solid rgba(255,255,255,.08); }
+.att-table td { padding: 8px; border-bottom: 1px solid rgba(255,255,255,.04); vertical-align: middle; }
+.att-table small { color: var(--text-secondary, #94a3b8); }
+.att-dim td { opacity: .55; }
+.att-pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: .78rem; font-weight: 600; }
+.att-pill-good { background: rgba(16,185,129,.12); color: #34d399; }
+.att-pill-warn { background: rgba(245,158,11,.12); color: #fbbf24; }
+.att-pill-bad { background: rgba(239,68,68,.12); color: #f87171; }
+.att-pill-info { background: rgba(59,130,246,.12); color: #60a5fa; }
+.att-pill-dim { background: rgba(148,163,184,.1); color: #94a3b8; }

@@ -683,6 +683,7 @@ function displayReport(result) {
     { key: 'overview', label: '📊 الملخص' },
     { key: 'notes', label: `📝 رأي المدقق${(result.textAbuse || []).length ? ` <b class="rtab-alert">🚨 ${(result.textAbuse || []).length}</b>` : ''}` },
     { key: 'speed', label: '⏱️ سرعة الرد' },
+    { key: 'hours', label: '🕘 المواعيد' },
     { key: 'audio', label: `🎤 الفويسات${audio.length ? ` (${audio.length})` : ''}${abusive ? ` <b class="rtab-alert">🚨 ${abusive}</b>` : ''}` },
     { key: 'questions', label: '❓ أسئلة بلا إجابة' },
     { key: 'history', label: '📈 تطور التقييم' }
@@ -722,6 +723,13 @@ function displayReport(result) {
   const metrics = renderResponseMetrics(stats.responseMetrics || {}, stats.evidenceByAccount || {});
   if (metrics) panel('speed').appendChild(metrics);
   else panel('speed').innerHTML = '<p class="qcx-empty">لا توجد بيانات سرعة رد في الفترة دي.</p>';
+
+  // المواعيد: أول وآخر رسالة لكل سيلز في كل يوم مقارنة بساعات شغله
+  const hoursHost = document.createElement('div');
+  hoursHost.className = 'att';
+  hoursHost.innerHTML = '<p class="qcx-loading">جاري حساب المواعيد...</p>';
+  panel('hours').appendChild(hoursHost);
+  loadAttendance(hoursHost, result.period, accountId);
 
   // الفويسات (المسيء الأول)
   const audioSection = audio.length ? renderAudioEvidence(audio) : null;
@@ -1822,3 +1830,49 @@ function startPeriodicSync() {
 
 // ===== Entry Point =====
 checkAuthAndInit();
+
+
+// ─── المواعيد: أول وآخر رسالة في اليوم مقابل ساعات العمل ─────────────────────
+async function loadAttendance(host, period, accountId) {
+  try {
+    const res = await fetch(`/api/manager-report?period=${encodeURIComponent(period || 'today')}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`);
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'تعذر التحميل');
+    host.innerHTML = renderAttendance(data);
+  } catch (err) {
+    host.innerHTML = `<p class="qcx-empty">تعذر حساب المواعيد: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function renderAttendance(data) {
+  const reps = (data.reps || []).filter(r => r.totals.salesMsgs || r.totals.customerMsgs);
+  if (!reps.length) return '<p class="qcx-empty">مفيش رسايل في الفترة دي.</p>';
+  return `<p class="att-note">يوم الشغل بيتحسب من 5 الفجر؛ الرسايل بعد نص الليل بتتحسب سهر على اليوم اللي قبله. مسموح بـ 15 دقيقة تأخير.</p>` + reps.map(rep => {
+    const t = rep.totals;
+    const rows = rep.days.map(d => `<tr class="att-${d.statusCls}">
+        <td><b>${escapeHtml(d.weekday)}</b><br><small>${escapeHtml(d.date.split('-').reverse().join('/'))}</small></td>
+        <td>${d.firstLabel}</td><td>${d.lastLabel}</td>
+        <td><span class="att-pill att-pill-${d.statusCls}">${escapeHtml(d.status)}</span></td>
+        <td>${d.salesMsgs || '—'}</td><td>${d.chats || '—'}</td>
+      </tr>`).join('');
+    return `<div class="att-card">
+      <div class="att-head">
+        <div><h4>${escapeHtml(rep.accountName)}</h4><small>مواعيده: ${rep.schedule.startLabel} → ${rep.schedule.endLabel} · ${escapeHtml(rep.schedule.workDays.join('، '))}</small></div>
+        <div class="att-kpis">
+          <span>متوسط أول رسالة <b>${t.avgFirst}</b></span>
+          <span>متوسط آخر رسالة <b>${t.avgLast}</b></span>
+          <span class="${t.lateDays ? 'bad' : ''}">أيام تأخير <b>${t.lateDays}</b></span>
+          <span class="${t.absentDays ? 'bad' : ''}">أيام من غير نشاط <b>${t.absentDays}</b></span>
+        </div>
+      </div>
+      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة</th><th>آخر رسالة</th><th>الالتزام</th><th>رسايل</th><th>شاتات</th></tr></thead><tbody>${rows}</tbody></table>
+    </div>`;
+  }).join('');
+}
+
+// ─── تقرير PDF لمدير المبيعات ────────────────────────────────────────────────
+window.openManagerPdf = function openManagerPdf() {
+  const accountId = document.getElementById('report-account')?.value || '';
+  const url = `/manager-report.html?period=${encodeURIComponent(currentPeriod || 'today')}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`;
+  window.open(url, '_blank');
+};

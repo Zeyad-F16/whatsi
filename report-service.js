@@ -1462,7 +1462,266 @@ async function getQcSummary({ days = 7, allowedAccountIds = null } = {}) {
   return await db.getQcSummary({ since, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null });
 }
 
+
+// ─── تقرير المدير المفصّل (PDF) ────────────────────────────────────────────────
+// يوم بيوم لكل سيلز: أول وآخر رسالة مقارنة بمواعيده، سرعة الرد، الشاتات وتقييمها، الصفقات والمخالفات.
+const MANAGER_PERIODS = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'];
+const PERIOD_TO_DAYS = { today: 1, yesterday: 'yesterday', last48h: 2, last7days: 7, thisMonth: 'month' };
+const PERIOD_LABELS = { today: 'اليوم', yesterday: 'أمس', last48h: 'آخر 48 ساعة', last7days: 'آخر 7 أيام', thisMonth: 'الشهر الحالي' };
+const WEEKDAY_NAMES = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+const ATTENDANCE_GRACE_MIN = 15;
+
+function cairoParts(ts) {
+  const d = new Date(ts);
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short'
+  }).formatToParts(d).map(p => [p.type, p.value]));
+  const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(parts.weekday);
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute), weekday };
+}
+// يوم الشغل بيبدأ 5 الفجر: رسايل السيلز بعد نص الليل (قبل 5 ص) تتحسب سهر على اليوم اللي قبله.
+const WORKDAY_CUTOFF_MIN = 5 * 60;
+function workParts(ts) {
+  const p = cairoParts(ts);
+  if (p.minutes >= WORKDAY_CUTOFF_MIN) return p;
+  return { date: shiftDateByDays(p.date, -1), minutes: p.minutes + 1440, weekday: (p.weekday + 6) % 7 };
+}
+function hhmmToMinutes(value, fallback) {
+  const [h, m] = String(value || fallback).split(':').map(Number);
+  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+}
+function minutesToLabel(min) {
+  if (min === null || min === undefined) return '—';
+  const total = ((min % 1440) + 1440) % 1440;
+  const h = Math.floor(total / 60), m = total % 60;
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${h < 12 ? 'ص' : 'م'}`;
+}
+function durationLabel(min) {
+  if (!min || min < 1) return '0 د';
+  const h = Math.floor(min / 60), m = Math.round(min % 60);
+  return h ? `${h} س${m ? ` ${m} د` : ''}` : `${m} د`;
+}
+function median(list) {
+  if (!list.length) return null;
+  const sorted = [...list].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+async function buildManagerReport({ period = 'last7days', accountId = null, allowedAccountIds = null } = {}) {
+  await initialize();
+  period = MANAGER_PERIODS.includes(period) ? period : 'last7days';
+  const [startIso, endIso] = db.getReportRange(period);
+  const startMs = Date.parse(startIso), endMs = Date.parse(endIso);
+  let accountIds = Array.isArray(allowedAccountIds) ? allowedAccountIds : null;
+  if (accountId) accountIds = accountIds ? accountIds.filter(id => id === accountId) : [accountId];
+
+  const excluded = getExcludedPhonesNormalized();
+  const keep = row => (!accountIds || accountIds.includes(row.account_id))
+    && !db.isNonCustomerChatId(row.chat_id)
+    && !excluded.has(String(row.chat_id || '').split('@')[0].replace(/\D/g, ''))
+    && !excluded.has(String(row.customer_phone || '').replace(/\D/g, ''));
+
+  const [messages, audioRows, qcChats, questions] = await Promise.all([
+    db.getTodayMessages(accountId || null, null, period),
+    db.getAudioMessages(accountId || null, null, period),
+    getQcChats({ days: PERIOD_TO_DAYS[period], allowedAccountIds, accountId }),
+    getUnansweredQuestions({ days: PERIOD_TO_DAYS[period] === 2 ? 2 : PERIOD_TO_DAYS[period], allowedAccountIds })
+  ]);
+  const textRows = messages.filter(keep);
+  const voiceRows = audioRows.filter(keep);
+  const schedules = getAccountScheduleMapSync();
+  const accountsList = await loadAccounts().catch(() => []);
+  const accountNameById = new Map((accountsList || []).map(a => [a.id, a.name]));
+
+  // كل الأحداث (نص + فويس) مرتبة لكل شات
+  const events = [
+    ...textRows.map(r => ({ accountId: r.account_id, accountName: r.account_name, chatId: r.chat_id, sender: r.sender, ts: Date.parse(r.timestamp), text: r.text || '' })),
+    ...voiceRows.map(r => ({ accountId: r.account_id, accountName: r.account_name, chatId: r.chat_id, sender: r.sender, ts: Date.parse(r.timestamp), text: r.transcript || '🎤', voice: true }))
+  ].filter(e => Number.isFinite(e.ts)).sort((a, b) => a.ts - b.ts);
+
+  // قائمة الأيام في الفترة
+  const days = [];
+  for (let t = startMs; ; t += 86400000) {
+    const d = workParts(Math.min(t, endMs - 1)).date;
+    if (!days.includes(d)) days.push(d);
+    if (t >= endMs - 1) break;
+  }
+  const nowParts = workParts(Date.now());
+  const todayDate = nowParts.date;
+
+  const reps = new Map();
+  const repFor = (id, name) => {
+    if (!reps.has(id)) {
+      const schedule = schedules.get(id) || { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
+      reps.set(id, { accountId: id, accountName: accountNameById.get(id) || name || id, schedule, days: new Map(), chatsByDay: new Map() });
+    }
+    return reps.get(id);
+  };
+  if (accountIds) for (const id of accountIds) if (accountNameById.has(id)) repFor(id, accountNameById.get(id));
+  else if (!accountId) for (const a of accountsList || []) if (a && a.id) repFor(a.id, a.name);
+
+  const dayFor = (rep, date) => {
+    if (!rep.days.has(date)) rep.days.set(date, { date, first: null, last: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), waits: [], unreplied: 0 });
+    return rep.days.get(date);
+  };
+
+  // أول/آخر رسالة + العدّادات
+  for (const e of events) {
+    const rep = repFor(e.accountId, e.accountName);
+    const parts = workParts(e.ts);
+    const day = dayFor(rep, parts.date);
+    day.chats.add(e.chatId);
+    if (e.sender === 'sales') {
+      day.salesMsgs++;
+      if (e.voice) day.salesVoices++;
+      if (day.first === null || parts.minutes < day.first) day.first = parts.minutes;
+      if (day.last === null || parts.minutes > day.last) day.last = parts.minutes;
+    } else {
+      day.customerMsgs++;
+    }
+  }
+
+  // سرعة الرد: أول رسالة طالب مستنية ← أول رد من السيلز في نفس الشات (بساعات العمل)
+  const byChat = new Map();
+  for (const e of events) {
+    const key = `${e.accountId}\u0000${e.chatId}`;
+    if (!byChat.has(key)) byChat.set(key, []);
+    byChat.get(key).push(e);
+  }
+  for (const list of byChat.values()) {
+    const rep = repFor(list[0].accountId, list[0].accountName);
+    let waitingSince = null;
+    for (const e of list) {
+      if (e.sender !== 'sales') {
+        if (waitingSince === null && !isConcludingCustomerMessage(e.text)) waitingSince = e.ts;
+      } else if (waitingSince !== null) {
+        const sec = calculateBusinessSeconds(waitingSince, e.ts, rep.schedule);
+        dayFor(rep, workParts(waitingSince).date).waits.push(sec / 60);
+        waitingSince = null;
+      }
+    }
+    if (waitingSince !== null) dayFor(rep, workParts(waitingSince).date).unreplied++;
+  }
+
+  // تقييم الشاتات لكل سيلز ولكل يوم (اليوم = آخر نشاط للشات في الفترة)
+  for (const chat of qcChats) {
+    const rep = repFor(chat.accountId, chat.accountName);
+    const date = chat.lastAt ? workParts(chat.lastAt).date : null;
+    if (!date) continue;
+    if (!rep.chatsByDay.has(date)) rep.chatsByDay.set(date, []);
+    rep.chatsByDay.get(date).push(chat);
+  }
+
+  const isScorable = c => c.score !== null && c.qc && c.qc.evidenceStatus !== 'insufficient';
+  const CRITICAL = new Set(['V05', 'V06', 'V12', 'V13', 'V15', 'V16', 'V17']);
+  const violationCodes = c => (Array.isArray(c.qc?.violations) ? c.qc.violations : []).map(v => (typeof v === 'string' ? v : v.code)).filter(Boolean);
+  const chatSummary = c => ({
+    customer: c.customer, customerPhone: c.customerPhone, score: c.score, scorable: isScorable(c),
+    stage: c.qc?.journeyStage ?? null,
+    package: c.qc?.packageDiscussed && !['none', 'unclear'].includes(c.qc.packageDiscussed) ? c.qc.packageDiscussed : '',
+    deal: c.qc?.deal ? { status: c.qc.deal.status, probability: c.qc.deal.probability, reason: c.qc.deal.reason || '', blocker: c.qc.deal.blocker || '' } : null,
+    violations: violationCodes(c),
+    violationDetails: (Array.isArray(c.qc?.violations) ? c.qc.violations : []).filter(v => v && v.code).slice(0, 3).map(v => ({ code: v.code, quote: v.quote || '', quoteFrom: v.quoteFrom || 'sales', betterReply: v.betterReply || '' })),
+    critical: violationCodes(c).some(code => CRITICAL.has(code)) || c.qc?.priceCorrect === false,
+    nextStep: c.qc?.nextStep && c.qc.nextStep.defined ? (c.qc.nextStep.description || '') : '',
+    conduct: (c.qc?.conduct?.flags || []).map(f => ({ type: f.type, severity: f.severity, quote: f.quote, explanation: f.explanation })),
+    summary: c.qc?.brief || c.qc?.summary || ''
+  });
+
+  const out = [];
+  for (const rep of reps.values()) {
+    const sched = rep.schedule || {};
+    const startMin = hhmmToMinutes(sched.start, '10:00');
+    const endMin = hhmmToMinutes(sched.end, '19:00');
+    const workDays = Array.isArray(sched.workDays) && sched.workDays.length ? sched.workDays.map(Number) : [6, 0, 1, 2, 3, 4];
+    const dayRows = days.map(date => {
+      const d = rep.days.get(date) || { first: null, last: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), waits: [], unreplied: 0 };
+      const weekday = cairoParts(Date.parse(`${date}T12:00:00Z`)).weekday;
+      const isWorkDay = sched.enabled === false ? true : workDays.includes(weekday);
+      const isToday = date === todayDate;
+      const lateMin = d.first !== null && isWorkDay ? Math.max(0, d.first - startMin) : 0;
+      const dayOver = !isToday || nowParts.minutes >= endMin;
+      const earlyMin = d.last !== null && isWorkDay && dayOver ? Math.max(0, endMin - d.last) : 0;
+      let status, statusCls;
+      if (!isWorkDay) { status = d.salesMsgs ? 'اشتغل في يوم إجازة' : 'إجازة'; statusCls = d.salesMsgs ? 'info' : 'dim'; }
+      else if (!d.salesMsgs) {
+        status = isToday && !dayOver ? 'لسه مبدأش' : d.customerMsgs ? 'مردّش على حد طول اليوم' : 'مفيش أي نشاط (غياب أو البرنامج كان مقفول)';
+        statusCls = isToday && !dayOver ? 'dim' : 'bad';
+      } else if (d.first >= endMin) {
+        status = `مبدأش غير بعد المواعيد (${minutesToLabel(d.first)})`; statusCls = 'bad';
+      } else {
+        const late = lateMin > ATTENDANCE_GRACE_MIN, early = earlyMin > ATTENDANCE_GRACE_MIN;
+        status = late && early ? `اتأخر ${durationLabel(lateMin)} ومشي بدري ${durationLabel(earlyMin)}` : late ? `اتأخر ${durationLabel(lateMin)}` : early ? `آخر رسالة قبل الميعاد بـ ${durationLabel(earlyMin)}` : (isToday && !dayOver ? 'بدأ في ميعاده (اليوم لسه مخلصش)' : 'ملتزم بالمواعيد');
+        statusCls = late || early ? (late && early ? 'bad' : 'warn') : 'good';
+      }
+      const dayChats = (rep.chatsByDay.get(date) || []).map(chatSummary);
+      const scored = dayChats.filter(c => c.scorable);
+      const waitMedian = median(d.waits);
+      return {
+        date, weekday: WEEKDAY_NAMES[weekday], isWorkDay, isToday,
+        first: d.first, last: d.last, firstLabel: minutesToLabel(d.first), lastLabel: minutesToLabel(d.last),
+        lateMin, earlyMin, status, statusCls,
+        salesMsgs: d.salesMsgs, salesVoices: d.salesVoices, customerMsgs: d.customerMsgs, chats: d.chats.size,
+        replies: d.waits.length, medianReplyMin: waitMedian === null ? null : Math.round(waitMedian),
+        under5: d.waits.length ? Math.round(d.waits.filter(w => w <= 5).length * 100 / d.waits.length) : null,
+        unreplied: d.unreplied,
+        avgScore: scored.length ? Math.round(scored.reduce((s, c) => s + c.score, 0) / scored.length) : null,
+        critical: dayChats.filter(c => c.critical).length,
+        evaluatedChats: dayChats.sort((a, b) => (a.score ?? 999) - (b.score ?? 999))
+      };
+    });
+    const allChats = dayRows.flatMap(d => d.evaluatedChats);
+    const scored = allChats.filter(c => c.scorable);
+    const worked = dayRows.filter(d => d.isWorkDay && d.salesMsgs);
+    const workDaysInRange = dayRows.filter(d => d.isWorkDay && !(d.isToday && d.statusCls === 'dim'));
+    const vCount = {};
+    for (const c of allChats) for (const code of c.violations) vCount[code] = (vCount[code] || 0) + 1;
+    const deals = {};
+    for (const c of allChats) if (c.deal && c.deal.status && c.deal.status !== 'none') deals[c.deal.status] = (deals[c.deal.status] || 0) + 1;
+    const allWaits = [...rep.days.values()].flatMap(d => d.waits);
+    const firstTimes = worked.map(d => d.first).filter(v => v !== null);
+    const lastTimes = worked.filter(d => !d.isToday).map(d => d.last).filter(v => v !== null);
+    out.push({
+      accountId: rep.accountId, accountName: rep.accountName,
+      schedule: { start: sched.start || '10:00', end: sched.end || '19:00', startLabel: minutesToLabel(startMin), endLabel: minutesToLabel(endMin), workDays: workDays.map(i => WEEKDAY_NAMES[i]), enabled: sched.enabled !== false },
+      totals: {
+        workDays: workDaysInRange.length, daysWorked: worked.length,
+        absentDays: workDaysInRange.filter(d => !d.salesMsgs).length,
+        lateDays: worked.filter(d => d.lateMin > ATTENDANCE_GRACE_MIN).length,
+        earlyDays: worked.filter(d => d.earlyMin > ATTENDANCE_GRACE_MIN).length,
+        avgFirst: firstTimes.length ? minutesToLabel(Math.round(firstTimes.reduce((a, b) => a + b, 0) / firstTimes.length)) : '—',
+        avgLast: lastTimes.length ? minutesToLabel(Math.round(lastTimes.reduce((a, b) => a + b, 0) / lastTimes.length)) : '—',
+        salesMsgs: dayRows.reduce((s, d) => s + d.salesMsgs, 0), salesVoices: dayRows.reduce((s, d) => s + d.salesVoices, 0),
+        customerMsgs: dayRows.reduce((s, d) => s + d.customerMsgs, 0),
+        chats: new Set([...rep.days.values()].flatMap(d => [...d.chats])).size,
+        medianReplyMin: median(allWaits) === null ? null : Math.round(median(allWaits)),
+        under5: allWaits.length ? Math.round(allWaits.filter(w => w <= 5).length * 100 / allWaits.length) : null,
+        unreplied: dayRows.reduce((s, d) => s + d.unreplied, 0),
+        evaluated: allChats.length, scored: scored.length,
+        avgScore: scored.length ? Math.round(scored.reduce((s, c) => s + c.score, 0) / scored.length) : null,
+        critical: allChats.filter(c => c.critical).length,
+        topViolations: Object.entries(vCount).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([code, count]) => ({ code, count })),
+        deals,
+        conduct: allChats.flatMap(c => c.conduct.map(f => ({ ...f, customer: c.customer })))
+      },
+      questions: (questions || []).filter(q => q.accountId === rep.accountId).map(q => ({ customer: q.customer, question: q.question, status: q.status, salesReply: q.salesReply, inPlaybook: q.inPlaybook })),
+      textAbuse: buildTextAbuseEvidence(textRows.filter(r => r.account_id === rep.accountId)),
+      voiceAbuse: buildAudioEvidence(voiceRows.filter(r => r.account_id === rep.accountId)).filter(a => a.abusive).map(a => ({ time: a.time, sender: a.sender, customerName: a.customerName, transcript: a.transcript })),
+      days: dayRows
+    });
+  }
+  out.sort((a, b) => (b.totals.salesMsgs - a.totals.salesMsgs));
+  return {
+    success: true, period, periodLabel: PERIOD_LABELS[period],
+    from: startIso, to: endIso, fromLabel: formatCairoDateTime(new Date(startMs)), toLabel: formatCairoDateTime(new Date(endMs)),
+    generatedAt: formatCairoDateTime(new Date()), days, reps: out
+  };
+}
+
 module.exports = {
+  buildManagerReport,
   initialize,
   setUserDataPath,
   loadAccounts,

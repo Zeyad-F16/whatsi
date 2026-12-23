@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>تقرير أداء فريق المبيعات</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="manager-report.css">
+</head>
+<body>
+  <div class="toolbar no-print">
+    <div>
+      <b>تقرير PDF لمدير المبيعات</b>
+      <small>اضغط "حفظ PDF" واختار <b>Save as PDF</b> من نافذة الطباعة.</small>
+    </div>
+    <button id="print-btn" disabled>⬇️ حفظ PDF</button>
+  </div>
+  <main id="doc" class="doc">
+    <p class="loading">جاري تجهيز التقرير...</p>
+  </main>
+  <script src="manager-report.js"></script>
+</body>
+</html>

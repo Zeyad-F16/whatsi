@@ -1394,7 +1394,7 @@ module.exports = {
   completeAudioJob, markAudioJobForRetry, getAudioJobState, updateAudioFilePath, updateAudioTranscript,
   getAudioMessages, getCustomerNumbers, getTodayMessages,
   formatMessagesForGemini, buildReportInputManifest, getTodayStats, clearTodayMessages, purgeExpiredData,
-  getLocalDateString, getPool, formatPhoneNumber, getCairoMonthStart, realCustomerName, isNonCustomerChatId, updateCustomerPhoneForChat,
+  getLocalDateString, getPool, formatPhoneNumber, getCairoMonthStart, getReportRange, realCustomerName, isNonCustomerChatId, updateCustomerPhoneForChat,
   getDailyReportRevision, getCachedDailyReport, storeDailyReportCache,
   recordGeminiUsage, REPORT_PROMPT_VERSION, getLeadFollowupContacts, saveSalesDailyScores, getMonthlySalesScores,
   DATA_RETENTION_DAYS, DATA_RETENTION_MS,

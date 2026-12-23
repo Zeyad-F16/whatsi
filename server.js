@@ -189,6 +189,18 @@ app.delete('/api/users/:id', authenticateRequest, requireBoardMember, async (req
 // ===== 3. DASHBOARD & DATA ROUTES =====
 
 // 3.1. جلب الحسابات المسجلة ومواعيد عمل كل موظف (مفلترة حسب صلاحيات المستخدم)
+// تقرير المدير المفصّل: يوم بيوم لكل سيلز (مصدر صفحة الـ PDF وتبويب المواعيد)
+app.get('/api/manager-report', authenticateRequest, async (req, res) => {
+  try {
+    const result = await reportService.buildManagerReport({
+      period: req.query.period, accountId: req.query.accountId || null, allowedAccountIds: allowedAccountsFor(req)
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get('/api/accounts', authenticateRequest, async (req, res) => {
   try {
     const allAccounts = await reportService.loadAccounts();
