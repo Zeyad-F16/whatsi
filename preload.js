@@ -223,10 +223,27 @@ const pendingLidLookups = new Map();
 const recentLidLookupAttempts = new Map();
 let lidLookupQueue = Promise.resolve();
 
+// سؤال سيرفر واتساب "الرقم ده موجود؟" هو نفس اللي برامج السبام بتعمله، فلو اتكرر كتير
+// واتساب ممكن يحظر الحساب. عشان كده: سؤال واحد كل 45 ثانية، وحد أقصى 15 سؤال في اليوم لكل حساب.
+const LID_LOOKUP_GAP_MS = 45 * 1000;
+const LID_LOOKUP_DAILY_CAP = 15;
+
+function takeLidLookupSlot() {
+  try {
+    const key = `__whatsiLidLookups:${accountId || 'account-default'}`;
+    const today = new Date().toISOString().slice(0, 10);
+    const state = JSON.parse(localStorage.getItem(key) || '{}');
+    const used = state.date === today ? Number(state.count) || 0 : 0;
+    if (used >= LID_LOOKUP_DAILY_CAP) return false;
+    localStorage.setItem(key, JSON.stringify({ date: today, count: used + 1 }));
+    return true;
+  } catch (_) { return false; }
+}
+
 function queryLidOnWhatsApp(wid) {
   const lookup = lidLookupQueue.then(async () => {
-    // Keep remote fallback lookups serialized to avoid bursts against WhatsApp.
-    await new Promise(resolve => setTimeout(resolve, 250));
+    if (!takeLidLookupSlot()) return null;
+    await new Promise(resolve => setTimeout(resolve, LID_LOOKUP_GAP_MS));
     const query = window.require?.('WAWebQueryExistsJob');
     if (typeof query?.queryWidExists !== 'function') return null;
     // حد أقصى 5 ثواني: لو واتساب ما ردّش، نكمل بدل ما الطابور كله يقف للأبد.
@@ -259,7 +276,8 @@ async function resolveLidPhoneNumber(lid, allowRemoteLookup = true) {
 
       if (!allowRemoteLookup) return '';
       const lastAttempt = recentLidLookupAttempts.get(lid) || 0;
-      if (Date.now() - lastAttempt < 15 * 60 * 1000) return '';
+      // نفس الرقم ميتسألش عليه تاني قبل 24 ساعة
+      if (Date.now() - lastAttempt < 24 * 60 * 60 * 1000) return '';
       recentLidLookupAttempts.set(lid, Date.now());
 
       await queryLidOnWhatsApp(wid);
@@ -783,8 +801,10 @@ async function onMsgModel(model, options = {}) {
 // ─── سحب السجل الكامل لكل الشاتات (مرة لكل حساب، أو عند الطلب) ─────────────
 // واتساب ويب بيحمّل آخر رسايل بس من كل شات؛ هنا بنطلب الرسايل الأقدم من الموبايل
 // شات شات وبهدوء (تأخير بين كل طلب) لحد ما نوصل لأول رسالة أو لحد فترة الحفظ.
-const HISTORY_STEP_DELAY_MS = 700;
-const HISTORY_MAX_ROUNDS_PER_CHAT = 60; // كل جولة ≈ 50 رسالة → حتى ~3000 رسالة للشات
+// سحب السجل القديم بالراحة زي ما إنسان بيقلّب في الشاتات، مش دفعة واحدة سريعة.
+const HISTORY_STEP_DELAY_MS = 3000;
+const HISTORY_CHAT_DELAY_MS = 8000;
+const HISTORY_MAX_ROUNDS_PER_CHAT = 20; // كل جولة ≈ 50 رسالة → حتى ~1000 رسالة للشات
 let historyBackfillRunning = false;
 let historyBackfillTimer = null;
 
@@ -846,7 +866,7 @@ async function backfillHistory(force = false) {
       if ((index + 1) % 5 === 0 || index === chats.length - 1) {
         reportHistoryProgress({ status: 'running', done: index + 1, total: chats.length, messages: loadedMessages });
       }
-      await sleep(HISTORY_STEP_DELAY_MS);
+      await sleep(HISTORY_CHAT_DELAY_MS);
     }
     try { localStorage.setItem(historyDoneKey(), new Date().toISOString()); } catch (_) {}
     reportHistoryProgress({ status: 'done', done: chats.length, total: chats.length, messages: loadedMessages });
