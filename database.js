@@ -257,16 +257,18 @@ function getCairoMonthStart(now = new Date()) {
   return getCairoDateRange(`${today.slice(0, 7)}-01`)[0];
 }
 
+// بداية اليوم بتوقيت القاهرة (12 ص) من N يوم فات: 0 = النهارده، 1 = امبارح...
+function getCairoDayStart(daysAgo = 0, now = new Date()) {
+  const [y, m, d] = getLocalDateString(now).split('-').map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d - daysAgo)).toISOString().slice(0, 10);
+  return getCairoDateRange(date)[0];
+}
+
 function getReportRange(period = 'today', date = null) {
   if (period === 'thisMonth') return [getCairoMonthStart(), new Date().toISOString()];
-  if (period === 'last7days') {
-    const end = new Date();
-    return [new Date(end.getTime() - LAST7_MS).toISOString(), end.toISOString()];
-  }
-  if (normalizeReportPeriod(period) === 'last48h') {
-    const end = new Date();
-    return [new Date(end.getTime() - 48 * 60 * 60 * 1000).toISOString(), end.toISOString()];
-  }
+  // كل الفترات أيام كاملة بتوقيت مصر تبدأ 12 ص: 7 أيام = النهارده + 6 أيام قبله، 48 ساعة = امبارح + النهارده.
+  if (period === 'last7days') return [getCairoDayStart(Math.min(7, DATA_RETENTION_DAYS) - 1), new Date().toISOString()];
+  if (normalizeReportPeriod(period) === 'last48h') return [getCairoDayStart(1), new Date().toISOString()];
   let reportDate = date || getLocalDateString();
   if (period === 'yesterday' && !date) {
     const [year, month, day] = reportDate.split('-').map(Number);
@@ -1328,6 +1330,16 @@ async function getQcChats({ since, until = null, accountIds = null, limit = 1000
 }
 
 /** عدد الشاتات النشطة في الفترة اللي لسه متقيّمتش أو اتغيرت بعد آخر تقييم. */
+// أول رسالة اتسجلت لكل حساب (بداية المراقبة) — الأيام قبلها مش غياب.
+async function getAccountsFirstActivity() {
+  const rows = await getPrisma().$queryRaw`
+    SELECT account_id, MIN(timestamp) AS first_at FROM (
+      SELECT account_id, timestamp FROM messages
+      UNION ALL SELECT account_id, timestamp FROM audio_messages
+    ) t GROUP BY account_id`;
+  return new Map(rows.map(r => [r.account_id, new Date(r.first_at).getTime()]));
+}
+
 async function countChatsPendingQc({ since, until = null, accountIds = null } = {}) {
   const sinceDate = since ? new Date(since) : new Date(Date.now() - 24 * 60 * 60 * 1000);
   const untilDate = until ? new Date(until) : new Date(Date.now() + 60000);
@@ -1399,7 +1411,7 @@ module.exports = {
   recordGeminiUsage, REPORT_PROMPT_VERSION, getLeadFollowupContacts, saveSalesDailyScores, getMonthlySalesScores,
   DATA_RETENTION_DAYS, DATA_RETENTION_MS,
   recordSalesChatSeen, getCustomerProfile, saveCustomerProfile, getActiveChatsForDate,
-  saveChatQc, getChatsNeedingQc, getQcSummary, getUnansweredQuestions, getQcChats, exportMessagesCsvRows, countChatsPendingQc, LAST7_MS,
+  saveChatQc, getChatsNeedingQc, getQcSummary, getUnansweredQuestions, getQcChats, exportMessagesCsvRows, countChatsPendingQc, LAST7_MS, getCairoDayStart, getAccountsFirstActivity,
   markAudioJobFailed,
   // Prisma instance مباشر للاستخدام الداخلي إن احتجت
   getPrisma

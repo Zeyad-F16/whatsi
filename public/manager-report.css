@@ -122,3 +122,43 @@ small.ltr, b.ltr { white-space: nowrap; }
   .cover { padding: 0; }
   .cover-band { margin-top: -10mm; padding-top: 20mm; }
 }
+
+/* الحساب: بونص / أوفر تايم / خصم */
+.pill.bonus { background: #e0f2fe; color: #0369a1; }
+.pill.ot { background: #f3e8ff; color: #7e22ce; }
+.tags { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+.tags .pill { white-space: normal; line-height: 1.5; }
+.pay-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 4px 0 6px; }
+.pay { border-radius: 10px; padding: 8px 10px; border: 1px solid var(--line); background: var(--soft); }
+.pay b { display: block; font-size: 17px; line-height: 1.3; }
+.pay span { font-size: 10.5px; color: var(--muted); display: block; }
+.pay em { font-style: normal; font-size: 10px; font-weight: 700; border-radius: 6px; padding: 0 6px; }
+.pay.bonus { background: #f0f9ff; border-color: #bae6fd; } .pay.bonus b { color: #0369a1; } .pay.bonus em { background: #e0f2fe; color: #0369a1; }
+.pay.ot { background: #faf5ff; border-color: #e9d5ff; } .pay.ot b { color: #7e22ce; } .pay.ot em { background: #f3e8ff; color: #7e22ce; }
+.pay.cut { background: var(--bad-bg); border-color: #fecaca; } .pay.cut b { color: var(--bad); } .pay.cut em { background: #fee2e2; color: var(--bad); }
+.pay.zero b { color: #94a3b8; }
+.pay-table td, .pay-table th { text-align: center; }
+.pay-table td:first-child, .pay-table th:first-child { text-align: right; }
+.c-bonus { color: #0369a1; font-weight: 700; } .c-ot { color: #7e22ce; font-weight: 700; } .c-bad { color: var(--bad); font-weight: 700; } .c-zero { color: #cbd5e1; }
+
+/* النشاط ساعة بساعة */
+.heat { table-layout: fixed; }
+.heat th, .heat td { text-align: center; padding: 4px 2px; }
+.heat th:first-child, .heat td:first-child { text-align: right; width: 21%; padding-right: 6px; }
+.heat td.sum { width: 13%; font-size: 10.5px; }
+.heat td.h { font-weight: 700; font-size: 11px; border: 2px solid #fff; border-radius: 6px; }
+.h.active { background: #bbf7d0; color: #166534; }
+.h.neglect { background: #fecaca; color: #991b1b; }
+.h.quiet { background: #f1f5f9; color: #94a3b8; }
+.h.future { background: #fff; color: #e2e8f0; }
+.h.off { background: repeating-linear-gradient(45deg, #f8fafc, #f8fafc 4px, #eef2f7 4px, #eef2f7 8px); color: #cbd5e1; }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 10.5px; color: var(--muted); margin: 2px 0 8px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: middle; margin-left: 4px; }
+.gaps { font-size: 10.5px; color: var(--bad); }
+.policy { background: #f0fdfa; border: 1px solid #99f6e4; color: #115e59; border-radius: 10px; padding: 8px 12px; font-size: 12px; margin: 0 0 10px; }
+.kpi.ot b { color: #7e22ce; }
+.heat td.sum { width: 17%; line-height: 1.5; }
+.heat th:first-child, .heat td:first-child { width: 17%; }
+.heat td.sum { width: 22%; text-align: right; padding-right: 8px; }
+.heat th:last-child { width: 22%; }
+.heat th:first-child { width: 20%; }

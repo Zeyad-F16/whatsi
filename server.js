@@ -391,6 +391,23 @@ app.get('/api/chat-messages', authenticateRequest, async (req, res) => {
   }
 });
 
+// 3.12.1. البحث عن شات طالب برقمه، وعرض الشات كله بالفويسات المفرغة وتقييمه
+app.get('/api/chat-lookup', authenticateRequest, async (req, res) => {
+  try {
+    res.json(await reportService.findChatsByPhone({ query: req.query.phone, allowedAccountIds: allowedAccountsFor(req) }));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+app.get('/api/full-chat', authenticateRequest, async (req, res) => {
+  try {
+    const { chatId, accountId } = req.query;
+    res.json(await reportService.getFullChat({ chatId, accountId, allowedAccountIds: allowedAccountsFor(req) }));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // 3.13. جلب بريف الطالب وملف العميل الدائم
 app.get('/api/customer-brief', authenticateRequest, async (req, res) => {
   try {

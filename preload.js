@@ -589,6 +589,7 @@ function tryHookCollection() {
 
   // استعد من الحالة الحالية، وأعد الفحص بعد كل مزامنة أو إعادة بناء للمجموعة.
   void recoverRecentMessages(MsgCollection);
+  startCatchUpTracking();
 
   console.log('[Whatsi] ✅ WAWebCollections.Msg hooked — all chats monitored in background.');
   return true;
@@ -879,6 +880,115 @@ async function backfillHistory(force = false) {
   }
 }
 window.__whatsiBackfillHistory = force => scheduleHistoryBackfill(force !== false);
+
+// ─── استرجاع الرسايل اللي فاتت ─────────────────────────────────────────────────
+// البرنامج بيسجل الرسايل وهي جاية بس. لو كان مقفول أو الواتساب فاصل (نت/بان/تسجيل خروج)
+// الرسايل اللي وصلت في الوقت ده مكانتش بتتسجل. هنا بنفتكر آخر وقت كنا متصلين فيه،
+// ولما نرجع نتصل بنسحب الرسايل من بعده للشاتات اللي كان فيها نشاط بس (بهدوء).
+const CATCHUP_MARGIN_SEC = 30 * 60;      // نرجع نص ساعة زيادة قبل آخر وقت للاحتياط
+const CATCHUP_MAX_ROUNDS = 8;            // ≈ 400 رسالة للشات كحد أقصى
+const CATCHUP_MIN_GAP_SEC = 3 * 60;      // انقطاع أقل من 3 دقايق مش محتاج سحب
+let catchUpSince = null;
+let catchUpRunning = false;
+let catchUpTimer = null;
+let catchUpTracking = false;
+let wasConnected = null;
+
+function aliveKey() { return `__whatsiAliveAt:${accountId || 'account-default'}`; }
+function readAliveAt() { try { return Number(localStorage.getItem(aliveKey())) || 0; } catch (_) { return 0; } }
+function writeAliveAt() { try { localStorage.setItem(aliveKey(), String(Math.floor(Date.now() / 1000))); } catch (_) {} }
+function isWhatsAppConnected() {
+  if (navigator.onLine === false) return false;
+  try {
+    const socket = window.require?.('WAWebSocketModel')?.Socket;
+    if (socket && typeof socket.state === 'string') return socket.state === 'CONNECTED';
+  } catch (_) {}
+  return true;
+}
+
+function markGapFrom(lastAliveSec) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!lastAliveSec || nowSec - lastAliveSec < CATCHUP_MIN_GAP_SEC) return;
+  const since = Math.max(lastAliveSec - CATCHUP_MARGIN_SEC, historyCutoffSeconds || 0);
+  catchUpSince = catchUpSince ? Math.min(catchUpSince, since) : since;
+  scheduleCatchUp(30000);
+}
+
+function catchUpTick() {
+  if (!collectionHooked || !accountId) return;
+  const connected = isWhatsAppConnected();
+  if (connected && wasConnected === false) markGapFrom(readAliveAt()); // رجع اتصل بعد قطع
+  if (connected) writeAliveAt();
+  wasConnected = connected;
+}
+
+function startCatchUpTracking() {
+  if (catchUpTracking || !accountId) return;
+  catchUpTracking = true;
+  // أول مرة بعد فتح البرنامج: الفترة من آخر مرة كان شغال لحد دلوقتي.
+  // لو مفيش وقت متسجل (أول تشغيل للخاصية دي) بنسحب آخر 48 ساعة.
+  const lastAlive = readAliveAt();
+  markGapFrom(lastAlive || Math.floor(Date.now() / 1000) - 48 * 3600);
+  if (!lastAlive) writeAliveAt();
+  setInterval(catchUpTick, 60000);
+}
+
+function scheduleCatchUp(delay = 30000) {
+  if (catchUpTimer) clearTimeout(catchUpTimer);
+  catchUpTimer = setTimeout(() => { catchUpTimer = null; void catchUpMissedMessages(); }, delay);
+}
+
+async function catchUpMissedMessages() {
+  if (catchUpSince === null || catchUpRunning || !accountId) return;
+  if (!collectionHooked || historyBackfillRunning || !isWhatsAppConnected()) { scheduleCatchUp(60000); return; }
+  let loader;
+  try { loader = window.require('WAWebChatLoadMessages'); } catch (_) {}
+  const collections = window.require?.('WAWebCollections');
+  const ChatCollection = collections?.Chat || collections?.default?.Chat;
+  if (typeof loader?.loadEarlierMsgs !== 'function' || !ChatCollection) return;
+
+  const since = catchUpSince;
+  catchUpSince = null;
+  catchUpRunning = true;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let chatsDone = 0, saved = 0;
+  try {
+    const chats = (ChatCollection.getModelsArray?.() || ChatCollection.models || [])
+      .filter(chat => !isNonCustomerChat(serializeWhatsAppId(safeModelValue(chat, 'id'))))
+      .filter(chat => Number(safeModelValue(chat, 't') || 0) >= since);
+    console.log(`[Whatsi] Catch-up: ${chats.length} chats had activity since ${new Date(since * 1000).toLocaleString()}`);
+    for (const chat of chats) {
+      for (let round = 0; round < CATCHUP_MAX_ROUNDS; round++) {
+        const msgs = chat.msgs;
+        const models = msgs?.getModelsArray?.() || [];
+        const oldest = models.length ? Number(safeModelValue(models[0], 't')) : Infinity;
+        if (models.length && oldest < since) break;
+        if (msgs?.msgLoadState?.noEarlierMsgs) break;
+        let loaded;
+        try { loaded = await loader.loadEarlierMsgs(chat, msgs); }
+        catch (error) { console.warn('[Whatsi] Catch-up load failed:', error?.message || error); break; }
+        if (!loaded || !loaded.length) break;
+        await sleep(HISTORY_STEP_DELAY_MS);
+      }
+      const recent = (chat.msgs?.getModelsArray?.() || []).filter(model => Number(safeModelValue(model, 't') || 0) >= since);
+      for (let i = 0; i < recent.length; i += 25) {
+        await Promise.all(recent.slice(i, i + 25).map(model => onMsgModel(model, { allowRemoteLookup: false })));
+      }
+      saved += recent.length;
+      chatsDone++;
+      await sleep(HISTORY_CHAT_DELAY_MS / 2);
+    }
+    writeAliveAt();
+    console.log(`[Whatsi] Catch-up finished: ${chatsDone} chats, ${saved} messages checked.`);
+  } catch (error) {
+    console.error('[Whatsi] Catch-up failed:', error?.message || error);
+    catchUpSince = catchUpSince ? Math.min(catchUpSince, since) : since;
+    scheduleCatchUp(5 * 60000);
+  } finally {
+    catchUpRunning = false;
+  }
+}
+window.__whatsiCatchUp = hours => { catchUpSince = Math.floor(Date.now() / 1000) - Math.max(1, Number(hours) || 24) * 3600; scheduleCatchUp(500); };
 
 // ─── تنزيل فويس عن طريق واتساب ويب نفسه ─────────────────────────────────────
 // رابط التحميل المباشر بيخلص بعد فترة (HTTP 403). واتساب ويب يقدر يطلب من الموبايل يعيد

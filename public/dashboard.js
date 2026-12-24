@@ -605,9 +605,9 @@ window.generateReport = async function(periodParam) {
   const loadingMessages = [
     period === 'today' ? 'يقرأ محادثات اليوم منذ منتصف الليل...' :
     period === 'yesterday' ? 'يقرأ تقرير ورسائل أمس المحفوظة...' :
-    period === 'last7days' ? 'يجمع ويفحص المحادثات خلال آخر 7 أيام...' :
+    period === 'last7days' ? 'يجمع ويفحص المحادثات خلال آخر 7 أيام (من 12 ص)...' :
     period === 'thisMonth' ? 'يجمع تقييم كل شاتات الشهر...' :
-    'يجمع المحادثات من آخر 48 ساعة...',
+    'يجمع المحادثات من أمس واليوم (من 12 ص أمس)...',
     'يحلل أسلوب ممثلي المبيعات وسرعة الرد...',
     'يكتشف الفرص الضائعة ونقاط التحسين...',
     'يرتب التوصيات حسب الأولوية...',
@@ -669,7 +669,7 @@ function displayReport(result) {
         ? `الشهر الحالي (من يوم 1 لحد دلوقتي)`
       : result.period === 'last7days'
         ? `آخر 7 أيام حتى الآن`
-        : `آخر 48 ساعة حتى الآن`;
+        : `أمس واليوم حتى الآن`;
   const subEl = document.getElementById('report-subtitle-text');
   if (subEl) subEl.textContent = subtitle;
 
@@ -706,6 +706,8 @@ function displayReport(result) {
   panel('overview').appendChild(qcHost);
   loadQcBoard(qcHost, days, accountId);
 
+  // البحث عن شات طالب برقمه (أول حاجة في رأي المدقق)
+  panel('notes').appendChild(renderChatLookup());
   // رأي المدقق (ملخص Gemini المختصر)
   const textAbuse = Array.isArray(result.textAbuse) ? result.textAbuse : [];
   if (textAbuse.length) panel('notes').appendChild(renderTextAbuse(textAbuse));
@@ -745,6 +747,112 @@ function displayReport(result) {
     if (qSelect.value !== want) { qSelect.value = want; if (typeof loadUnansweredQuestions === 'function') loadUnansweredQuestions(); }
   }
   dockPanel('monthly-scores-panel', panel('history'));
+}
+
+// ===== شات طالب كامل: ابحث برقمه وشوف كل الرسايل والفويسات المفرغة والتقييم =====
+// لو السيرفر قديم (متعملهوش restart) بيرجع صفحة HTML بدل JSON
+async function lookupJson(url) {
+  const res = await fetch(url);
+  const text = await res.text();
+  try { return JSON.parse(text); } catch {
+    throw new Error('السيرفر لسه شغال بالنسخة القديمة ومش عارف خاصية البحث دي. اعمل restart للسيرفر (pm2 restart 3 4) وجرب تاني.');
+  }
+}
+function renderChatLookup() {
+  const box = document.createElement('section');
+  box.className = 'clk';
+  box.innerHTML = `
+    <div class="clk-head">
+      <div><h3>🔎 شات طالب كامل</h3><small>ابحث برقم الطالب أو اسمه أو الـ ID بتاع الواتساب، وهيظهر لك الشات كله من أوله بالفويسات متفرغة وتقييم الشات.</small></div>
+      <form class="clk-form">
+        <input type="search" class="clk-input" placeholder="رقم، اسم، أو ID الواتساب" autocomplete="off">
+        <button type="submit" class="action-btn">عرض الشات</button>
+      </form>
+    </div>
+    <div class="clk-body"></div>`;
+  const body = box.querySelector('.clk-body');
+  const input = box.querySelector('.clk-input');
+
+  async function openChat(chatId, accountId) {
+    body.innerHTML = '<p class="qcx-loading">جاري تحميل الشات كله...</p>';
+    try {
+      const data = await lookupJson(`/api/full-chat?chatId=${encodeURIComponent(chatId)}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`);
+      if (!data.success) throw new Error(data.error || 'تعذر تحميل الشات');
+      body.innerHTML = renderFullChat(data.chat, data.messages);
+    } catch (err) {
+      body.innerHTML = `<p class="clk-error">${escapeHtml(err.message)}</p>`;
+    }
+  }
+
+  box.querySelector('.clk-form').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const phone = input.value.trim();
+    if (!phone) return input.focus();
+    body.innerHTML = '<p class="qcx-loading">بدوّر...</p>';
+    try {
+      const data = await lookupJson(`/api/chat-lookup?phone=${encodeURIComponent(phone)}`);
+      if (!data.success) throw new Error(data.error || 'تعذر البحث');
+      const chats = data.chats || [];
+      const what = data.mode === 'name' ? 'الاسم ده' : data.mode === 'id' ? 'الـ ID ده' : 'الرقم ده';
+      if (!chats.length) {
+        const hint = data.mode === 'name' && /^[a-z0-9._]+$/i.test(phone.replace(/^@/, ''))
+          ? '<br><small>لو ده اسم المستخدم اللي بيبدأ بـ @ في الواتساب (username)، البرنامج مش بيسجله. ابحث باسم الطالب أو رقمه.</small>' : '';
+        body.innerHTML = `<p class="clk-error">مفيش شات بـ${what}.${hint}</p>`; return;
+      }
+      if (chats.length === 1) return openChat(chats[0].chatId, chats[0].accountId);
+      body.innerHTML = `<p class="clk-note">لقيت ${chats.length} شات بـ${what}${chats.length >= 30 ? ' (أول 30، اكتب الاسم أوضح)' : ''}. اختار الشات:</p>
+        <div class="clk-pick">${chats.map(c => `<button class="clk-pick-item" data-chat="${escapeHtml(c.chatId)}" data-acc="${escapeHtml(c.accountId || '')}">
+          <div>${studentLabel(c)}<br><small class="clk-id" dir="ltr">${escapeHtml(c.chatId)}</small></div><span>مع <b>${escapeHtml(c.accountName)}</b> · ${c.msgs} رسالة${c.voices ? ` (${c.voices} فويس)` : ''} · آخر رسالة ${escapeHtml(c.lastAt)}</span></button>`).join('')}</div>`;
+      body.querySelectorAll('.clk-pick-item').forEach(b => b.addEventListener('click', () => openChat(b.dataset.chat, b.dataset.acc)));
+    } catch (err) {
+      body.innerHTML = `<p class="clk-error">${escapeHtml(err.message)}</p>`;
+    }
+  });
+  return box;
+}
+
+function renderFullChat(chat, messages) {
+  const qc = chat.qc;
+  const c = chat.counts;
+  const dateLabel = d => { const [y, m, dd] = d.split('-'); const w = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'][new Date(`${d}T12:00:00Z`).getUTCDay()]; return `${w} ${dd}/${m}/${y}`; };
+  let qcHtml = '<p class="clk-note">الشات ده لسه متقيّمش.</p>';
+  if (qc) {
+    const deal = qc.deal && DEAL_GROUPS.find(g => g.key === qc.deal.status);
+    const violations = (qc.violations || []).filter(v => v && (v.code || typeof v === 'string'));
+    const score = qc.evidenceStatus === 'insufficient' ? null : qc.score;
+    qcHtml = `<div class="clk-qc">
+      <div class="clk-qc-top">
+        <div class="clk-score ${score === null ? '' : score >= 75 ? 'good' : score >= 55 ? 'mid' : 'bad'}"><b>${score ?? '—'}</b><span>${score === null ? 'كلام قليل' : 'من 100'}</span></div>
+        <div class="clk-qc-facts">
+          ${qc.journeyStage ? `<span>📍 وصل لـ <b>${escapeHtml(STAGE_NAMES[qc.journeyStage] || qc.journeyStage)}</b></span>` : ''}
+          ${PACKAGE_NAMES[qc.packageDiscussed] ? `<span>📦 ${escapeHtml(PACKAGE_NAMES[qc.packageDiscussed])}</span>` : ''}
+          ${deal ? `<span class="clk-deal clk-deal-${deal.cls}">${deal.icon} ${escapeHtml(deal.title)}${qc.deal.probability ? ` · ${qc.deal.probability}%` : ''}</span>` : ''}
+          ${qc.nextStep && qc.nextStep.defined ? `<span>➡️ ${escapeHtml(qc.nextStep.description || '')}</span>` : '<span class="clk-bad">مفيش خطوة جاية متفق عليها</span>'}
+        </div>
+      </div>
+      ${qc.brief || qc.summary ? `<p class="clk-brief">${escapeHtml(qc.brief || qc.summary)}</p>` : ''}
+      ${violations.length ? `<div class="clk-viol"><b>الأخطاء:</b>${violations.map(v => { const code = typeof v === 'string' ? v : v.code; return `<div class="clk-viol-item"><span class="clk-tag">${escapeHtml(QC_VIOLATION_TITLES[code] || code)}</span>${v.quote ? ` «${escapeHtml(v.quote)}»` : ''}${v.betterReply ? `<div class="clk-better">✅ الأصح: «${escapeHtml(v.betterReply)}»</div>` : ''}</div>`; }).join('')}</div>` : '<p class="clk-good">مفيش أخطاء في الشات ده ✅</p>'}
+      ${qc.evaluatedAt ? `<small class="clk-note">آخر تقييم: ${escapeHtml(qc.evaluatedAt)}</small>` : ''}
+    </div>`;
+  }
+  let lastDate = '';
+  const bubbles = messages.map(m => {
+    let sep = '';
+    if (m.date !== lastDate) { lastDate = m.date; sep = `<div class="clk-day">${dateLabel(m.date)}</div>`; }
+    const mine = m.sender === 'sales';
+    const content = m.type === 'audio'
+      ? `<div class="clk-voice">🎤 فويس${m.durationSec ? ` · ${m.durationSec} ث` : ''}</div>${m.transcript ? `<div class="clk-text">${escapeHtml(m.transcript)}</div>` : '<div class="clk-text clk-muted">لسه متفرغش</div>'}`
+      : `<div class="clk-text">${escapeHtml(m.text || '')}</div>`;
+    return `${sep}<div class="clk-msg ${mine ? 'clk-sales' : 'clk-cust'}"><div class="clk-bubble">${content}<small>${mine ? '👔 ' + escapeHtml(m.accountName || 'السيلز') : '👤 الطالب'} · ${escapeHtml(m.displayTime || '')}</small></div></div>`;
+  }).join('');
+  return `<div class="clk-chat">
+    <div class="clk-info">
+      <div>${studentLabel(chat)} <small class="clk-id" dir="ltr">${escapeHtml(chat.chatId)}</small><br><small>مع السيلز <b>${escapeHtml(chat.accountName)}</b> · من ${escapeHtml(chat.firstAt)} لحد ${escapeHtml(chat.lastAt)}</small></div>
+      <div class="clk-counts"><span>${c.total} رسالة</span><span>👔 ${c.sales}</span><span>👤 ${c.customer}</span><span>🎤 ${c.voices} فويس${c.untranscribed ? ` (${c.untranscribed} لسه متفرغوش)` : ''}</span></div>
+    </div>
+    ${qcHtml}
+    <div class="clk-thread">${bubbles}</div>
+  </div>`;
 }
 
 // ===== رأي المدقق: ملخص قصير + كارت لكل سيلز، كله من بيانات تقييم الشاتات =====
@@ -1067,7 +1175,7 @@ function renderDealsPanel(chats) {
 }
 
 function renderQcBoard(chats, pending, days) {
-  const periodLabel = days === 'month' ? 'الشهر ده' : days === 'yesterday' ? 'امبارح' : days === 1 ? 'النهارده' : days === 2 ? 'آخر 48 ساعة' : `آخر ${days} أيام`;
+  const periodLabel = days === 'month' ? 'الشهر ده' : days === 'yesterday' ? 'امبارح' : days === 1 ? 'النهارده' : days === 2 ? 'أمس واليوم' : `آخر ${days} أيام`;
   const pendingNote = pending > 0
     ? `<div class="qcx-pending">⏳ في ${pending} شات لسه بيتقيّموا دلوقتي — الصفحة هتتحدث لوحدها.</div>` : '';
   if (!chats.length) {
@@ -1847,25 +1955,36 @@ async function loadAttendance(host, period, accountId) {
 function renderAttendance(data) {
   const reps = (data.reps || []).filter(r => r.totals.salesMsgs || r.totals.customerMsgs);
   if (!reps.length) return '<p class="qcx-empty">مفيش رسايل في الفترة دي.</p>';
-  return `<p class="att-note">يوم الشغل بيتحسب من 5 الفجر؛ الرسايل بعد نص الليل بتتحسب سهر على اليوم اللي قبله. مسموح بـ 15 دقيقة تأخير.</p>` + reps.map(rep => {
+  const dur = m => !m ? '—' : m < 60 ? `${m} د` : `${Math.floor(m / 60)} س${m % 60 ? ` ${m % 60} د` : ''}`;
+  const daysAr = n => n === 1 ? 'يوم واحد' : n === 2 ? 'يومين' : n <= 10 ? `${n} أيام` : `${n} يوم`;
+  const policy = data.policy || { start: '10:00 ص', end: '6:00 م', offDay: 'الجمعة', graceMin: 15, idleGapMin: 30 };
+  return `<p class="att-note">الشيفت من ${escapeHtml(policy.start)} لـ ${escapeHtml(policy.end)} و${escapeHtml(policy.offDay)} إجازة، بتوقيت القاهرة (اليوم بيبدأ 12 ص).
+    <b class="att-c-bonus">بونص</b> = وقت الشغل الفعلي قبل 10 · <b class="att-c-ot">أوفر تايم</b> = وقت الشغل الفعلي بعد 6 أو بالليل أو يوم الجمعة (الرسايل اللي بينها أقل من 15 د تتحسب شغل متصل) ·
+    <b class="att-c-bad">خصم</b> = تأخير أكتر من ${policy.graceMin} د، أو تكاسل (${policy.idleGapMin} د أو أكتر جوه الشيفت مبعتش فيها ولا رسالة وفي طالب مستني رد)، أو غياب.</p>` + reps.map(rep => {
     const t = rep.totals;
-    const rows = rep.days.map(d => `<tr class="att-${d.statusCls}">
+    const rows = rep.days.map(d => `<tr class="${!d.isWorkDay && !d.salesMsgs ? 'att-dim' : ''}">
         <td><b>${escapeHtml(d.weekday)}</b><br><small>${escapeHtml(d.date.split('-').reverse().join('/'))}</small></td>
         <td>${d.firstLabel}</td><td>${d.lastLabel}</td>
-        <td><span class="att-pill att-pill-${d.statusCls}">${escapeHtml(d.status)}</span></td>
-        <td>${d.salesMsgs || '—'}</td><td>${d.chats || '—'}</td>
+        <td><div class="att-tags">${(d.tags || []).map(x => `<span class="att-pill att-pill-${x.cls}">${escapeHtml(x.text)}</span>`).join('')}</div></td>
+        <td><div class="att-hours">${(d.hours || []).map(h => `<i class="att-h att-h-${h.cls}" title="الساعة ${escapeHtml(h.label)}: ${h.cls === 'active' ? `${h.sales} رسالة` : h.cls === 'neglect' ? `مفيش رد و${h.waitingMin} د انتظار` : h.cls === 'quiet' ? 'هادي' : h.cls === 'off' ? 'إجازة' : 'لسه'}">${h.hour % 12 || 12}</i>`).join('')}</div>
+          ${d.isWorkDay && d.shiftHours ? `<small class="att-range">${(d.activeRanges || []).length ? `نشط ${d.activeRanges.map(r => `من ${r.from} لـ ${r.to}`).join('، و')}` : 'مكانش نشط ولا ساعة'}<br><b>${d.activeHours} من ${d.shiftHours} ساعات نشاط</b></small>` : ''}</td>
+        <td>${d.shiftChats || '—'}</td>
+        <td class="${d.outsideChats ? 'att-c-ot' : ''}">${d.outsideChats || '—'}</td><td>${d.medianReplyMin === null ? '—' : d.medianReplyMin < 1 ? 'أقل من دقيقة' : dur(d.medianReplyMin)}</td>
       </tr>`).join('');
     return `<div class="att-card">
       <div class="att-head">
-        <div><h4>${escapeHtml(rep.accountName)}</h4><small>مواعيده: ${rep.schedule.startLabel} → ${rep.schedule.endLabel} · ${escapeHtml(rep.schedule.workDays.join('، '))}</small></div>
+        <div><h4>${escapeHtml(rep.accountName)}</h4><small>${rep.trackedFrom && data.days && rep.trackedFrom > data.days[0] ? `المراقبة بدأت ${escapeHtml(rep.trackedFrom.split('-').reverse().join('/'))} · ` : ''}اشتغل ${t.daysWorked} من ${t.workDays} يوم عمل · متوسط أول رسالة ${t.avgFirst} · آخر رسالة ${t.avgLast}</small></div>
         <div class="att-kpis">
-          <span>متوسط أول رسالة <b>${t.avgFirst}</b></span>
-          <span>متوسط آخر رسالة <b>${t.avgLast}</b></span>
-          <span class="${t.lateDays ? 'bad' : ''}">أيام تأخير <b>${t.lateDays}</b></span>
-          <span class="${t.absentDays ? 'bad' : ''}">أيام من غير نشاط <b>${t.absentDays}</b></span>
+          <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل 10 <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
+          <span class="${t.overtimeDays ? 'ot' : ''}">أوفر تايم: اشتغل بعد 6 <b>${t.overtimeDays ? `${dur(t.overtimeMin)}</b> <small>في ${daysAr(t.overtimeDays)}</small>` : '—</b>'}</span>
+          <span class="${t.lateDays ? 'bad' : ''}">تأخير <b>${t.lateDays ? `${dur(t.lateMin)}</b> <small>في ${daysAr(t.lateDays)}</small>` : '—</b>'}</span>
+          <span class="${t.slackDays ? 'bad' : ''}">تكاسل <b>${t.slackDays ? `${dur(t.slackMin)}</b> <small>في ${daysAr(t.slackDays)}</small>` : '—</b>'}</span>
+          <span class="${t.absentDays ? 'bad' : ''}">غياب <b>${t.absentDays || '—'}</b></span>
+          <span>ساعات نشاط <b>${t.activeHours} من ${t.shiftHours}</b></span>
+          <span class="${t.outsideChats ? 'ot' : ''}">شاتات برة المواعيد <b>${t.outsideChats || '—'}</b></span>
         </div>
       </div>
-      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة</th><th>آخر رسالة</th><th>الالتزام</th><th>رسايل</th><th>شاتات</th></tr></thead><tbody>${rows}</tbody></table>
+      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة</th><th>آخر رسالة</th><th>الحالة</th><th>ساعات العمل (من 10 ص لـ 6 م)</th><th>شاتات في الشيفت</th><th>شاتات برة المواعيد</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
     </div>`;
   }).join('');
 }

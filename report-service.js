@@ -512,7 +512,7 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
         ? `الشهر الحالي حتى ${formatCairoDateTime()}`
       : period === 'last7days'
         ? `آخر 7 أيام حتى ${formatCairoDateTime()}`
-        : `آخر 48 ساعة حتى ${formatCairoDateTime()}`;
+        : `أمس واليوم حتى ${formatCairoDateTime()}`;
 
   const cutoffDate = db.getLocalDateString(new Date(Date.now() - DATA_RETENTION_MS));
   const cacheableDate = selectedDate > cutoffDate;
@@ -536,14 +536,12 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   const now = Date.now();
   const [periodStartIso, periodEndIso] = isMonth
     ? [db.getCairoMonthStart(), new Date(now).toISOString()]
-    : period === 'last7days'
-    ? [new Date(now - db.LAST7_MS).toISOString(), new Date(now).toISOString()]
-    : period === 'last48h'
-      ? [new Date(now - 48 * 60 * 60 * 1000).toISOString(), new Date(now).toISOString()]
+    : (period === 'last7days' || period === 'last48h')
+      ? db.getReportRange(period)
       : getCairoDateRange(selectedDate);
   const periodStart = Date.parse(periodStartIso);
   const periodEnd = Math.min(Date.parse(periodEndIso), now);
-  const observationHours = isMonth ? Math.max(24, Math.round((now - Date.parse(db.getCairoMonthStart())) / 3600000)) : period === 'last7days' ? Math.round(db.LAST7_MS / 3600000) : period === 'last48h' ? 48 : 24;
+  const observationHours = isMonth ? Math.max(24, Math.round((now - Date.parse(db.getCairoMonthStart())) / 3600000)) : (period === 'last7days' || period === 'last48h') ? Math.max(24, Math.round((now - periodStart) / 3600000)) : 24;
   const schedules = getAccountScheduleMapSync();
   const excludedPhones = getExcludedPhonesNormalized();
 
@@ -712,7 +710,7 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
     report.monthlyScores = await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null);
     if (['last48h', 'last7days'].includes(period)) {
       const timestamps = [...messages.map(row => row.timestamp), ...audioRows.map(row => row.timestamp)].map(value => new Date(value).getTime()).filter(Number.isFinite);
-      if (timestamps.length) report.cacheValidUntil = new Date(timestamps.reduce((earliest, value) => Math.min(earliest, value), Infinity) + (period === 'last7days' ? db.LAST7_MS : 48 * 60 * 60 * 1000)).toISOString();
+      if (timestamps.length) report.cacheValidUntil = getCairoDateRange(selectedDate)[1];
     }
     if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
   }
@@ -992,6 +990,99 @@ async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTim
 
   messages.hasMore = hasMore;
   return messages;
+}
+
+// ─── البحث عن شات طالب برقمه وعرض الشات كله (رسايل + فويسات بالتفريغ + التقييم) ───
+async function findChatsByPhone({ query = '', allowedAccountIds = null } = {}) {
+  await initialize();
+  const raw = String(query || '').trim().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+  if (!raw) return { success: false, error: 'اكتب رقم الطالب أو اسمه أو الـ ID بتاع الواتساب' };
+  if (Array.isArray(allowedAccountIds) && !allowedAccountIds.length) return { success: true, chats: [] };
+  const accFilter = Array.isArray(allowedAccountIds) ? Prisma.sql`AND account_id IN (${Prisma.join(allowedAccountIds)})` : Prisma.sql``;
+  // توحيد الحروف العربي عشان "احمد" تلاقي "أحمد" و"ة/ه" و"ى/ي"
+  const normSql = col => Prisma.sql`translate(lower(COALESCE(${Prisma.raw(col)}, '')), 'أإآةى', 'اااهي')`;
+  const normJs = v => v.toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+  let match, mode;
+  if (raw.includes('@')) {
+    // الـ ID بتاع الواتساب زي 123456789@lid أو 2010...@c.us
+    mode = 'id';
+    const id = raw.toLowerCase().replace(/\s/g, '');
+    match = col => Prisma.sql`(lower(${Prisma.raw(col)}.chat_id) = ${id} OR lower(${Prisma.raw(col)}.chat_id) LIKE ${`${id.split('@')[0]}@%`})`;
+  } else if (/[\p{L}]/u.test(raw)) {
+    mode = 'name';
+    if (raw.length < 2) return { success: false, error: 'اكتب حرفين على الأقل من الاسم' };
+    const like = `%${normJs(raw)}%`;
+    match = col => Prisma.sql`(${normSql(`${col}.customer_name`)} LIKE ${like}
+      OR ${Prisma.raw(col)}.chat_id IN (SELECT chat_id FROM customer_profiles cp WHERE ${normSql('cp.customer_name')} LIKE ${like}))`;
+  } else {
+    mode = 'phone';
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length < 7) return { success: false, error: 'اكتب الرقم كامل (7 أرقام على الأقل)' };
+    // رقم موبايل أو ID رقمي (lid): بنقارن بآخر 10 أرقام في رقم الطالب أو الـ ID
+    const key = digits.length > 10 ? digits.slice(-10) : digits.replace(/^0+/, '');
+    const like = `%${key}`;
+    match = col => Prisma.sql`(regexp_replace(COALESCE(${Prisma.raw(col)}.customer_phone,''), '[^0-9]', '', 'g') LIKE ${like}
+      OR regexp_replace(split_part(COALESCE(${Prisma.raw(col)}.chat_id,''), '@', 1), '[^0-9]', '', 'g') LIKE ${like})`;
+  }
+  const rows = await db.getPrisma().$queryRaw(Prisma.sql`
+    SELECT chat_id, account_id, MAX(account_name) AS account_name, MAX(customer_name) AS customer_name, MAX(customer_phone) AS customer_phone,
+           COUNT(*) AS msgs, SUM(CASE WHEN kind = 'audio' THEN 1 ELSE 0 END) AS voices, MIN(timestamp) AS first_at, MAX(timestamp) AS last_at
+    FROM (
+      SELECT chat_id, account_id, account_name, customer_name, customer_phone, timestamp, 'text' AS kind FROM messages m
+        WHERE ${match('m')} AND chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' ${accFilter}
+      UNION ALL
+      SELECT chat_id, account_id, account_name, customer_name, customer_phone, timestamp, 'audio' AS kind FROM audio_messages a
+        WHERE ${match('a')} AND chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' ${accFilter}
+    ) t
+    GROUP BY chat_id, account_id
+    ORDER BY MAX(timestamp) DESC
+    LIMIT 30`);
+  const accounts = await loadAccounts().catch(() => []);
+  const nameById = new Map((accounts || []).map(a => [a.id, a.name]));
+  return {
+    success: true, mode,
+    chats: rows.map(r => ({
+      chatId: r.chat_id, accountId: r.account_id, accountName: nameById.get(r.account_id) || r.account_name || '',
+      customer: db.realCustomerName(r.customer_name, r.chat_id) || '', customerPhone: db.formatPhoneNumber(r.customer_phone || '') || '',
+      msgs: Number(r.msgs) || 0, voices: Number(r.voices) || 0,
+      firstAt: formatCairoDateTime(new Date(r.first_at)), lastAt: formatCairoDateTime(new Date(r.last_at))
+    }))
+  };
+}
+
+async function getFullChat({ chatId, accountId = null, allowedAccountIds = null } = {}) {
+  await initialize();
+  if (!chatId) return { success: false, error: 'chatId مطلوب' };
+  const messages = [];
+  let before = null, beforeId = null;
+  for (let page = 0; page < 10; page++) {
+    const batch = await getChatMessages({ chatId, accountId, limit: 1000, beforeTimestamp: before, beforeId, allowedAccountIds });
+    messages.unshift(...batch);
+    if (!batch.hasMore || !batch.length) break;
+    before = batch[0].timestamp; beforeId = batch[0].id;
+  }
+  if (!messages.length) return { success: false, error: 'مفيش رسايل للشات ده أو مش مسموح لك تشوفه' };
+  const profile = await db.getCustomerProfile(chatId);
+  const qc = profile && profile.qc_payload ? profile.qc_payload : null;
+  const day = ts => cairoParts(new Date(ts).getTime()).date;
+  return {
+    success: true,
+    chat: {
+      chatId, accountId: messages[messages.length - 1].accountId, accountName: messages[messages.length - 1].accountName,
+      customer: db.realCustomerName(profile?.customer_name || messages.find(m => m.customerName)?.customerName, chatId) || '',
+      customerPhone: messages.find(m => m.customerPhone)?.customerPhone || '',
+      firstAt: formatCairoDateTime(new Date(messages[0].timestamp)), lastAt: formatCairoDateTime(new Date(messages[messages.length - 1].timestamp)),
+      counts: {
+        total: messages.length,
+        sales: messages.filter(m => m.sender === 'sales').length,
+        customer: messages.filter(m => m.sender !== 'sales').length,
+        voices: messages.filter(m => m.type === 'audio').length,
+        untranscribed: messages.filter(m => m.type === 'audio' && !m.transcript).length
+      },
+      qc: qc ? { ...qc, score: profile.qc_score ?? qc.overallScore ?? null, evaluatedAt: profile.qc_evaluated_at ? formatCairoDateTime(new Date(profile.qc_evaluated_at)) : '' } : null
+    },
+    messages: messages.map(m => ({ ...m, date: day(m.timestamp) }))
+  };
 }
 
 async function getLatestMessageIds() {
@@ -1333,8 +1424,9 @@ function periodWindow(days) {
     const [start, end] = getCairoDateRange(shiftDateByDays(db.getLocalDateString(), -1));
     return { since: new Date(start), until: new Date(end) };
   }
+  // أيام كاملة بتوقيت مصر: 1 = النهارده من 12 ص، 7 = النهارده + 6 أيام قبله.
   const d = Math.max(1, Math.min(3650, Number(days) || 1));
-  return { since: new Date(Date.now() - d * 86400000), until: null };
+  return { since: new Date(db.getCairoDayStart(d - 1)), until: null };
 }
 
 /** بطاقات التقرير: كل شات نشط في الفترة مع تقييمه. */
@@ -1359,7 +1451,7 @@ async function countPendingQc({ days = 1, allowedAccountIds = null, accountId = 
 function refreshQcForPeriod({ days = 1 } = {}) {
   const sinceHours = days === 'yesterday' ? 48 : days === 'month'
     ? Math.ceil((Date.now() - Date.parse(db.getCairoMonthStart())) / 3600000) + 1
-    : Math.max(1, Math.min(3650, Number(days) || 1)) * 24;
+    : Math.ceil((Date.now() - periodWindow(days).since.getTime()) / 3600000) + 1;
   runChatQcSweep({ sinceHours, idleMinutes: 5, limit: 60 }).catch(err => console.warn('[ChatQC] refresh failed:', err.message));
 }
 
@@ -1373,7 +1465,7 @@ async function exportMessagesCsv(write, { days = null, allowedAccountIds = null,
   await initialize();
   let accountIds = Array.isArray(allowedAccountIds) ? allowedAccountIds : null;
   if (accountId) accountIds = accountIds ? accountIds.filter(id => id === accountId) : [accountId];
-  const since = days ? new Date(Date.now() - Math.max(1, Number(days)) * 86400000) : null;
+  const since = days ? periodWindow(days).since : null;
   const excluded = getExcludedPhonesNormalized();
   // تاريخ بأرقام إنجليزية (2026-12-15 21:29) عشان Excel يفهمه ويرتب ويفلتر عليه.
   const excelTime = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -1452,13 +1544,13 @@ function startQcBackfill({ days = 365 } = {}) {
 
 async function getUnansweredQuestions({ days = 7, allowedAccountIds = null, onlyMissingFromPlaybook = false } = {}) {
   await initialize();
-  const since = (days === 'month' || days === 'yesterday') ? periodWindow(days).since : new Date(Date.now() - Math.max(1, Math.min(90, Number(days) || 7)) * 86400000);
+  const since = periodWindow((days === 'month' || days === 'yesterday') ? days : Math.max(1, Math.min(90, Number(days) || 7))).since;
   return await db.getUnansweredQuestions({ since, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null, onlyMissingFromPlaybook });
 }
 
 async function getQcSummary({ days = 7, allowedAccountIds = null } = {}) {
   await initialize();
-  const since = (days === 'month' || days === 'yesterday') ? periodWindow(days).since : new Date(Date.now() - Math.max(1, Math.min(90, Number(days) || 7)) * 86400000);
+  const since = periodWindow((days === 'month' || days === 'yesterday') ? days : Math.max(1, Math.min(90, Number(days) || 7))).since;
   return await db.getQcSummary({ since, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null });
 }
 
@@ -1467,7 +1559,7 @@ async function getQcSummary({ days = 7, allowedAccountIds = null } = {}) {
 // يوم بيوم لكل سيلز: أول وآخر رسالة مقارنة بمواعيده، سرعة الرد، الشاتات وتقييمها، الصفقات والمخالفات.
 const MANAGER_PERIODS = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'];
 const PERIOD_TO_DAYS = { today: 1, yesterday: 'yesterday', last48h: 2, last7days: 7, thisMonth: 'month' };
-const PERIOD_LABELS = { today: 'اليوم', yesterday: 'أمس', last48h: 'آخر 48 ساعة', last7days: 'آخر 7 أيام', thisMonth: 'الشهر الحالي' };
+const PERIOD_LABELS = { today: 'اليوم', yesterday: 'أمس', last48h: 'أمس واليوم', last7days: 'آخر 7 أيام', thisMonth: 'الشهر الحالي' };
 const WEEKDAY_NAMES = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 const ATTENDANCE_GRACE_MIN = 15;
 
@@ -1479,13 +1571,14 @@ function cairoParts(ts) {
   const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(parts.weekday);
   return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute), weekday };
 }
-// يوم الشغل بيبدأ 5 الفجر: رسايل السيلز بعد نص الليل (قبل 5 ص) تتحسب سهر على اليوم اللي قبله.
-const WORKDAY_CUTOFF_MIN = 5 * 60;
-function workParts(ts) {
-  const p = cairoParts(ts);
-  if (p.minutes >= WORKDAY_CUTOFF_MIN) return p;
-  return { date: shiftDateByDays(p.date, -1), minutes: p.minutes + 1440, weekday: (p.weekday + 6) % 7 };
-}
+// سياسة الشركة: الشغل من 10 ص لـ 6 م والجمعة إجازة. اليوم بتوقيت مصر بيبدأ 12 ص.
+const COMPANY_SCHEDULE = { enabled: true, start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
+const SHIFT_START_MIN = 10 * 60;
+const SHIFT_END_MIN = 18 * 60;
+const IDLE_GAP_MIN = 30;   // سكوت 30 دقيقة أو أكتر وفي طالب مستني = تكاسل
+const EXTRA_MIN = 5;       // بدري/أوفر تايم يتحسب من 5 دقايق
+const NEGLECT_HOUR_MIN = 15; // ساعة من غير ولا رسالة وفي طالب مستني 15 دقيقة أو أكتر فيها
+const NIGHT_END_MIN = 6 * 60; // رسايل من 12 ص لـ 6 ص = شغل بالليل (أوفر تايم)، مش بداية بدري
 function hhmmToMinutes(value, fallback) {
   const [h, m] = String(value || fallback).split(':').map(Number);
   return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
@@ -1497,6 +1590,7 @@ function minutesToLabel(min) {
   const h12 = h % 12 === 0 ? 12 : h % 12;
   return `${h12}:${String(m).padStart(2, '0')} ${h < 12 ? 'ص' : 'م'}`;
 }
+function hourLabel(h) { const h12 = h % 12 === 0 ? 12 : h % 12; return `${h12} ${h < 12 ? 'ص' : 'م'}`; }
 function durationLabel(min) {
   if (!min || min < 1) return '0 د';
   const h = Math.floor(min / 60), m = Math.round(min % 60);
@@ -1508,12 +1602,43 @@ function median(list) {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
+// دمج فترات [from, to] متداخلة
+function mergeIntervals(list) {
+  const sorted = list.filter(i => i.to > i.from).sort((a, b) => a.from - b.from);
+  const out = [];
+  for (const i of sorted) {
+    const last = out[out.length - 1];
+    if (last && i.from <= last.to) last.to = Math.max(last.to, i.to);
+    else out.push({ from: i.from, to: i.to });
+  }
+  return out;
+}
+// وقت الشغل الفعلي: رسايل السيلز اللي بينها أقل من 15 دقيقة تتحسب شغل متصل،
+// وكل فترة شغل بتاخد 3 دقايق زيادة (وقت كتابة آخر رسالة فيها). الفترات الفاضية مش بتتحسب.
+const SESSION_GAP_MIN = 15, SESSION_TAIL_MIN = 3;
+function workSessions(timestamps, from, to) {
+  const list = timestamps.filter(t => t >= from && t < to).sort((a, b) => a - b);
+  const sessions = [];
+  for (const t of list) {
+    const last = sessions[sessions.length - 1];
+    if (last && t - last.to <= SESSION_GAP_MIN * 60000) last.to = t;
+    else sessions.push({ from: t, to: t });
+  }
+  const minutes = sessions.reduce((sum, x) => sum + Math.min((x.to - x.from) / 60000 + SESSION_TAIL_MIN, (to - x.from) / 60000), 0);
+  return { minutes: Math.round(minutes), sessions, msgs: list.length };
+}
+function overlapMs(intervals, from, to) {
+  let sum = 0;
+  for (const i of intervals) sum += Math.max(0, Math.min(i.to, to) - Math.max(i.from, from));
+  return sum;
+}
 
 async function buildManagerReport({ period = 'last7days', accountId = null, allowedAccountIds = null } = {}) {
   await initialize();
   period = MANAGER_PERIODS.includes(period) ? period : 'last7days';
   const [startIso, endIso] = db.getReportRange(period);
   const startMs = Date.parse(startIso), endMs = Date.parse(endIso);
+  const nowMs = Date.now();
   let accountIds = Array.isArray(allowedAccountIds) ? allowedAccountIds : null;
   if (accountId) accountIds = accountIds ? accountIds.filter(id => id === accountId) : [accountId];
 
@@ -1527,88 +1652,104 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     db.getTodayMessages(accountId || null, null, period),
     db.getAudioMessages(accountId || null, null, period),
     getQcChats({ days: PERIOD_TO_DAYS[period], allowedAccountIds, accountId }),
-    getUnansweredQuestions({ days: PERIOD_TO_DAYS[period] === 2 ? 2 : PERIOD_TO_DAYS[period], allowedAccountIds })
+    getUnansweredQuestions({ days: PERIOD_TO_DAYS[period], allowedAccountIds })
   ]);
   const textRows = messages.filter(keep);
   const voiceRows = audioRows.filter(keep);
-  const schedules = getAccountScheduleMapSync();
   const accountsList = await loadAccounts().catch(() => []);
   const accountNameById = new Map((accountsList || []).map(a => [a.id, a.name]));
+  const firstActivity = await db.getAccountsFirstActivity().catch(() => new Map());
 
-  // كل الأحداث (نص + فويس) مرتبة لكل شات
   const events = [
     ...textRows.map(r => ({ accountId: r.account_id, accountName: r.account_name, chatId: r.chat_id, sender: r.sender, ts: Date.parse(r.timestamp), text: r.text || '' })),
     ...voiceRows.map(r => ({ accountId: r.account_id, accountName: r.account_name, chatId: r.chat_id, sender: r.sender, ts: Date.parse(r.timestamp), text: r.transcript || '🎤', voice: true }))
   ].filter(e => Number.isFinite(e.ts)).sort((a, b) => a.ts - b.ts);
 
-  // قائمة الأيام في الفترة
+  // الأيام في الفترة (تقويم مصر، كل يوم من 12 ص لـ 12 ص)
   const days = [];
-  for (let t = startMs; ; t += 86400000) {
-    const d = workParts(Math.min(t, endMs - 1)).date;
-    if (!days.includes(d)) days.push(d);
-    if (t >= endMs - 1) break;
-  }
-  const nowParts = workParts(Date.now());
-  const todayDate = nowParts.date;
+  const lastDate = cairoParts(Math.max(startMs, endMs - 1)).date;
+  for (let d = cairoParts(startMs).date; d <= lastDate; d = shiftDateByDays(d, 1)) days.push(d);
+  const todayDate = cairoParts(nowMs).date;
 
   const reps = new Map();
   const repFor = (id, name) => {
-    if (!reps.has(id)) {
-      const schedule = schedules.get(id) || { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
-      reps.set(id, { accountId: id, accountName: accountNameById.get(id) || name || id, schedule, days: new Map(), chatsByDay: new Map() });
-    }
+    if (!reps.has(id)) reps.set(id, { accountId: id, accountName: accountNameById.get(id) || name || id, days: new Map(), chatsByDay: new Map(), waitIntervals: [] });
     return reps.get(id);
   };
-  if (accountIds) for (const id of accountIds) if (accountNameById.has(id)) repFor(id, accountNameById.get(id));
-  else if (!accountId) for (const a of accountsList || []) if (a && a.id) repFor(a.id, a.name);
+  if (accountIds) { for (const id of accountIds) if (accountNameById.has(id)) repFor(id, accountNameById.get(id)); }
+  else for (const a of accountsList || []) if (a && a.id) repFor(a.id, a.name);
 
   const dayFor = (rep, date) => {
-    if (!rep.days.has(date)) rep.days.set(date, { date, first: null, last: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), waits: [], unreplied: 0 });
+    if (!rep.days.has(date)) rep.days.set(date, { date, first: null, last: null, nightFirst: null, nightLast: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), salesTs: [], shiftChats: new Set(), outsideChats: new Set(), waits: [], unreplied: 0 });
     return rep.days.get(date);
   };
 
-  // أول/آخر رسالة + العدّادات
   for (const e of events) {
     const rep = repFor(e.accountId, e.accountName);
-    const parts = workParts(e.ts);
+    const parts = cairoParts(e.ts);
     const day = dayFor(rep, parts.date);
     day.chats.add(e.chatId);
     if (e.sender === 'sales') {
       day.salesMsgs++;
       if (e.voice) day.salesVoices++;
-      if (day.first === null || parts.minutes < day.first) day.first = parts.minutes;
-      if (day.last === null || parts.minutes > day.last) day.last = parts.minutes;
+      day.salesTs.push(e.ts);
+      const inShift = COMPANY_SCHEDULE.workDays.includes(parts.weekday) && parts.minutes >= SHIFT_START_MIN && parts.minutes < SHIFT_END_MIN;
+      (inShift ? day.shiftChats : day.outsideChats).add(e.chatId);
+      if (parts.minutes < NIGHT_END_MIN) {
+        if (day.nightFirst === null || parts.minutes < day.nightFirst) day.nightFirst = parts.minutes;
+        if (day.nightLast === null || parts.minutes > day.nightLast) day.nightLast = parts.minutes;
+      } else {
+        if (day.first === null || parts.minutes < day.first) day.first = parts.minutes;
+        if (day.last === null || parts.minutes > day.last) day.last = parts.minutes;
+      }
     } else {
       day.customerMsgs++;
     }
   }
 
-  // سرعة الرد: أول رسالة طالب مستنية ← أول رد من السيلز في نفس الشات (بساعات العمل)
+  // الطالب اللي كتب قبل 6 م بيتحاسب عليه في شيفت نفس اليوم، واللي كتب بعد 6 م في شيفت اليوم اللي بعده.
+  // كده الشاتات القديمة اللي محدش رد عليها متفضلش تتحسب تكاسل كل يوم.
+  const owningShiftEnd = ts => {
+    const p = cairoParts(ts);
+    const date = p.minutes < SHIFT_END_MIN ? p.date : shiftDateByDays(p.date, 1);
+    return Date.parse(getCairoDateRange(date)[0]) + SHIFT_END_MIN * 60000;
+  };
+
+  // فترات انتظار الطلاب: من أول رسالة طالب مستنية لحد أول رد من السيلز في نفس الشات
   const byChat = new Map();
   for (const e of events) {
     const key = `${e.accountId}\u0000${e.chatId}`;
     if (!byChat.has(key)) byChat.set(key, []);
     byChat.get(key).push(e);
   }
+  // رسالة محتاجة رد فعلًا: سؤال أو طلب أو فويس (مش "تمام" أو "ماشي" أو كلام عادي)
+  const NEEDS_REPLY = /[?؟]|ممكن|عايز|عاوز|عايزة|عاوزة|محتاج|ازاي|إزاي|امتى|إمتى|فين|كام|ليه|إيه|ايه|هل |لو سمحت|بكام|السعر|الفلوس|المنحة|الباقة|التقديم|الأوراق|الاوراق/;
   for (const list of byChat.values()) {
     const rep = repFor(list[0].accountId, list[0].accountName);
-    let waitingSince = null;
+    let waitingSince = null, needsReply = false;
     for (const e of list) {
       if (e.sender !== 'sales') {
-        if (waitingSince === null && !isConcludingCustomerMessage(e.text)) waitingSince = e.ts;
+        if (waitingSince === null && !isConcludingCustomerMessage(e.text)) { waitingSince = e.ts; needsReply = false; }
+        if (waitingSince !== null && (e.voice || NEEDS_REPLY.test(e.text || ''))) needsReply = true;
       } else if (waitingSince !== null) {
-        const sec = calculateBusinessSeconds(waitingSince, e.ts, rep.schedule);
-        dayFor(rep, workParts(waitingSince).date).waits.push(sec / 60);
+        const sec = calculateBusinessSeconds(waitingSince, e.ts, COMPANY_SCHEDULE);
+        dayFor(rep, cairoParts(waitingSince).date).waits.push(sec / 60);
+        // للتكاسل: رد في نفس الشيفت، أو الطالب كان سائل/طالب حاجة. الرد بعد أيام على "تمام" مش انتظار.
+        const shiftEnd = owningShiftEnd(waitingSince);
+        if (e.ts <= shiftEnd || needsReply) rep.waitIntervals.push({ from: waitingSince, to: Math.min(e.ts, shiftEnd) });
         waitingSince = null;
       }
     }
-    if (waitingSince !== null) dayFor(rep, workParts(waitingSince).date).unreplied++;
+    if (waitingSince !== null) {
+      dayFor(rep, cairoParts(waitingSince).date).unreplied++;
+      // انتظار من غير أي رد مش بيدخل في التكاسل: ممكن تكون رسالة مش محتاجة رد (بيتعد لوحده في "من غير رد")
+      rep.openWaits = (rep.openWaits || 0) + 1;
+    }
   }
 
-  // تقييم الشاتات لكل سيلز ولكل يوم (اليوم = آخر نشاط للشات في الفترة)
   for (const chat of qcChats) {
     const rep = repFor(chat.accountId, chat.accountName);
-    const date = chat.lastAt ? workParts(chat.lastAt).date : null;
+    const date = chat.lastAt ? cairoParts(chat.lastAt).date : null;
     if (!date) continue;
     if (!rep.chatsByDay.has(date)) rep.chatsByDay.set(date, []);
     rep.chatsByDay.get(date).push(chat);
@@ -1632,39 +1773,118 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
 
   const out = [];
   for (const rep of reps.values()) {
-    const sched = rep.schedule || {};
-    const startMin = hhmmToMinutes(sched.start, '10:00');
-    const endMin = hhmmToMinutes(sched.end, '19:00');
-    const workDays = Array.isArray(sched.workDays) && sched.workDays.length ? sched.workDays.map(Number) : [6, 0, 1, 2, 3, 4];
-    const dayRows = days.map(date => {
-      const d = rep.days.get(date) || { first: null, last: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), waits: [], unreplied: 0 };
-      const weekday = cairoParts(Date.parse(`${date}T12:00:00Z`)).weekday;
-      const isWorkDay = sched.enabled === false ? true : workDays.includes(weekday);
+    const waitUnion = mergeIntervals(rep.waitIntervals);
+    const trackedFrom = firstActivity.has(rep.accountId) ? cairoParts(firstActivity.get(rep.accountId)).date : null;
+    const dayRows = days.filter(date => trackedFrom && date >= trackedFrom).map(date => {
+      const d = rep.days.get(date) || { first: null, last: null, nightFirst: null, nightLast: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), salesTs: [], shiftChats: new Set(), outsideChats: new Set(), waits: [], unreplied: 0 };
+      const dayStartMs = Date.parse(getCairoDateRange(date)[0]);
+      const weekday = cairoParts(dayStartMs + 12 * 3600000).weekday;
+      const isWorkDay = COMPANY_SCHEDULE.workDays.includes(weekday);
       const isToday = date === todayDate;
-      const lateMin = d.first !== null && isWorkDay ? Math.max(0, d.first - startMin) : 0;
-      const dayOver = !isToday || nowParts.minutes >= endMin;
-      const earlyMin = d.last !== null && isWorkDay && dayOver ? Math.max(0, endMin - d.last) : 0;
-      let status, statusCls;
-      if (!isWorkDay) { status = d.salesMsgs ? 'اشتغل في يوم إجازة' : 'إجازة'; statusCls = d.salesMsgs ? 'info' : 'dim'; }
-      else if (!d.salesMsgs) {
-        status = isToday && !dayOver ? 'لسه مبدأش' : d.customerMsgs ? 'مردّش على حد طول اليوم' : 'مفيش أي نشاط (غياب أو البرنامج كان مقفول)';
-        statusCls = isToday && !dayOver ? 'dim' : 'bad';
-      } else if (d.first >= endMin) {
-        status = `مبدأش غير بعد المواعيد (${minutesToLabel(d.first)})`; statusCls = 'bad';
-      } else {
-        const late = lateMin > ATTENDANCE_GRACE_MIN, early = earlyMin > ATTENDANCE_GRACE_MIN;
-        status = late && early ? `اتأخر ${durationLabel(lateMin)} ومشي بدري ${durationLabel(earlyMin)}` : late ? `اتأخر ${durationLabel(lateMin)}` : early ? `آخر رسالة قبل الميعاد بـ ${durationLabel(earlyMin)}` : (isToday && !dayOver ? 'بدأ في ميعاده (اليوم لسه مخلصش)' : 'ملتزم بالمواعيد');
-        statusCls = late || early ? (late && early ? 'bad' : 'warn') : 'good';
+      const shiftStartMs = dayStartMs + SHIFT_START_MIN * 60000;
+      const shiftEndMs = dayStartMs + SHIFT_END_MIN * 60000;
+      const shiftOver = nowMs >= shiftEndMs;
+      const shiftStarted = nowMs >= shiftStartMs;
+      const salesTs = [...d.salesTs].sort((a, b) => a - b);
+      const nightStartMs = dayStartMs + NIGHT_END_MIN * 60000;
+      const nightMsgs = salesTs.filter(t => t < nightStartMs).length;
+      const salesBefore = salesTs.filter(t => t >= nightStartMs && t < shiftStartMs).length;
+      const dayTs = salesTs.filter(t => t >= nightStartMs);
+      const salesAfter = salesTs.filter(t => t >= shiftEndMs).length;
+
+      // نشاط ساعة بساعة جوه الشيفت
+      const hours = [];
+      for (let h = SHIFT_START_MIN / 60; h < SHIFT_END_MIN / 60; h++) {
+        const hs = dayStartMs + h * 3600000, he = hs + 3600000;
+        const sales = salesTs.filter(t => t >= hs && t < he).length;
+        const waitingMin = Math.round(overlapMs(waitUnion, hs, Math.min(he, nowMs)) / 60000);
+        let cls;
+        if (!isWorkDay) cls = 'off';
+        else if (hs >= nowMs) cls = 'future';
+        else if (sales) cls = 'active';
+        else if (waitingMin >= NEGLECT_HOUR_MIN) cls = 'neglect';
+        else cls = 'quiet';
+        hours.push({ hour: h, label: hourLabel(h), sales, waitingMin, cls });
       }
+
+      // فترات التكاسل: طالب مستني ومفيش ولا رسالة من السيلز 30 دقيقة أو أكتر (بعد ما بدأ شغله)
+      const gaps = [];
+      if (isWorkDay && dayTs.length) {
+        const clipFrom = Math.max(shiftStartMs, dayTs[0]);
+        // بعد آخر رسالة = مشي بدري (ليه وسم لوحده)، مش تكاسل
+        const clipTo = Math.min(shiftEndMs, nowMs, Math.max(dayTs[dayTs.length - 1], clipFrom));
+        for (const seg of waitUnion) {
+          const from = Math.max(seg.from, clipFrom), to = Math.min(seg.to, clipTo);
+          if (to - from < IDLE_GAP_MIN * 60000) continue;
+          const points = [from, ...salesTs.filter(t => t > from && t < to), to];
+          for (let i = 1; i < points.length; i++) {
+            const minutes = Math.round((points[i] - points[i - 1]) / 60000);
+            if (minutes >= IDLE_GAP_MIN) gaps.push({ from: points[i - 1], to: points[i], minutes });
+          }
+        }
+      }
+      const slackMin = gaps.reduce((s, g) => s + g.minutes, 0);
+
+      // فترات النشاط: الساعات المتتالية اللي بعت فيها رسايل جوه الشيفت (مثلاً من 10 ص لـ 1 م)
+      const activeRanges = [];
+      for (const h of hours) {
+        if (h.cls !== 'active') continue;
+        const last = activeRanges[activeRanges.length - 1];
+        if (last && last.to === h.hour) last.to = h.hour + 1;
+        else activeRanges.push({ from: h.hour, to: h.hour + 1 });
+      }
+
+      const dayEndMs = dayStartMs + 1440 * 60000;
+      const morningWork = isWorkDay ? workSessions(salesTs, nightStartMs, shiftStartMs) : { minutes: 0, sessions: [], msgs: 0 };
+      const eveningWork = isWorkDay ? workSessions(salesTs, shiftEndMs, dayEndMs) : workSessions(salesTs, nightStartMs, dayEndMs);
+      const nightWork = workSessions(salesTs, dayStartMs, nightStartMs);
+      const earlyStartMin = morningWork.minutes;
+      const nightMin = nightWork.minutes;
+      const eveningMin = eveningWork.minutes;
+      const overtimeMin = eveningMin + nightMin;
+      const span = w => w.sessions.length ? `من ${minutesToLabel(cairoParts(w.sessions[0].from).minutes)} لـ ${minutesToLabel(cairoParts(w.sessions[w.sessions.length - 1].to).minutes)}` : '';
+      const lateMin = isWorkDay && d.first !== null && d.first > SHIFT_START_MIN ? Math.min(d.first, SHIFT_END_MIN) - SHIFT_START_MIN : 0;
+      const earlyLeaveMin = isWorkDay && d.last !== null && shiftOver && d.last < SHIFT_END_MIN ? SHIFT_END_MIN - d.last : 0;
+      const isLate = lateMin > ATTENDANCE_GRACE_MIN;
+      const isEarlyLeave = earlyLeaveMin > ATTENDANCE_GRACE_MIN;
+      const daySales = d.first !== null;
+      const absent = isWorkDay && !daySales && (shiftOver || (isToday && shiftStarted && nowMs - shiftStartMs > 2 * 3600000));
+
+      // الوسوم: بونص / أوفر تايم / خصم
+      const tags = [];
+      if (!isWorkDay) {
+        if (daySales) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل يوم الإجازة ${durationLabel(eveningMin)} فعلي (${span(eveningWork)}) · أوفر تايم` });
+        else if (!nightMin) tags.push({ kind: 'off', cls: 'dim', text: 'إجازة (الجمعة)' });
+      } else if (absent) {
+        tags.push({ kind: 'absent', cls: 'bad', text: d.customerMsgs ? 'مردّش على أي طالب طول اليوم · خصم' : 'مفيش أي نشاط (غياب أو البرنامج كان مقفول) · خصم' });
+      } else if (!daySales) {
+        tags.push({ kind: 'pending', cls: 'dim', text: shiftStarted ? 'لسه مبعتش ولا رسالة' : 'الشيفت لسه مبدأش' });
+      } else {
+        if (earlyStartMin >= EXTRA_MIN) tags.push({ kind: 'bonus', cls: 'bonus', text: `اشتغل قبل 10: ${durationLabel(earlyStartMin)} فعلي (${span(morningWork)}، ${morningWork.msgs} رسالة) · بونص` });
+        if (isLate) tags.push({ kind: 'late', cls: 'bad', text: `اتأخر ${durationLabel(lateMin)} (أول رسالة ${minutesToLabel(d.first)}) · خصم` });
+        if (slackMin >= IDLE_GAP_MIN) tags.push({ kind: 'slack', cls: 'bad', text: `تكاسل ${durationLabel(slackMin)}: سكت ${gaps.length === 1 ? 'مرة' : gaps.length === 2 ? 'مرتين' : `${gaps.length} مرات`} وطلاب مستنيين (${[...gaps].sort((a, b) => a.from - b.from).slice(0, 3).map(g => `${minutesToLabel(cairoParts(g.from).minutes)}–${minutesToLabel(cairoParts(g.to).minutes)}`).join('، ')}${gaps.length > 3 ? '…' : ''}) · خصم` });
+        if (isEarlyLeave) tags.push({ kind: 'early_leave', cls: 'warn', text: `آخر رسالة ${minutesToLabel(d.last)} قبل 6 بـ ${durationLabel(earlyLeaveMin)}` });
+        if (eveningMin >= EXTRA_MIN) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل بعد 6: ${durationLabel(eveningMin)} فعلي (${span(eveningWork)}، ${eveningWork.msgs} رسالة) · أوفر تايم` });
+        if (!tags.some(t => ['late', 'slack', 'early_leave'].includes(t.kind))) tags.unshift({ kind: 'ok', cls: 'good', text: isToday && !shiftOver ? 'بدأ في ميعاده (الشيفت لسه شغال)' : 'ملتزم بالمواعيد' });
+      }
+
+      if (nightWork.msgs) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل بالليل بعد 12: ${durationLabel(nightMin)} فعلي (${span(nightWork)}، ${nightWork.msgs} رسالة) · أوفر تايم` });
+
       const dayChats = (rep.chatsByDay.get(date) || []).map(chatSummary);
       const scored = dayChats.filter(c => c.scorable);
       const waitMedian = median(d.waits);
+      const pastHours = hours.filter(h => h.cls !== 'future' && h.cls !== 'off');
       return {
-        date, weekday: WEEKDAY_NAMES[weekday], isWorkDay, isToday,
+        date, weekday: WEEKDAY_NAMES[weekday], isWorkDay, isToday, absent,
         first: d.first, last: d.last, firstLabel: minutesToLabel(d.first), lastLabel: minutesToLabel(d.last),
-        lateMin, earlyMin, status, statusCls,
+        earlyStartMin, overtimeMin, lateMin: isLate ? lateMin : 0, earlyLeaveMin: isEarlyLeave ? earlyLeaveMin : 0, slackMin,
+        tags, status: tags[0]?.text || '', statusCls: tags.find(t => t.cls === 'bad')?.cls || tags[0]?.cls || 'dim',
+        hours, activeRanges: activeRanges.map(r => ({ from: hourLabel(r.from), to: hourLabel(r.to), hours: r.to - r.from })), activeHours: pastHours.filter(h => h.cls === 'active').length, neglectHours: pastHours.filter(h => h.cls === 'neglect').length, shiftHours: pastHours.length,
+        gaps: gaps.sort((a, b) => b.minutes - a.minutes).slice(0, 5).map(g => ({ from: minutesToLabel(cairoParts(g.from).minutes), to: minutesToLabel(cairoParts(g.to).minutes), minutes: g.minutes })),
         salesMsgs: d.salesMsgs, salesVoices: d.salesVoices, customerMsgs: d.customerMsgs, chats: d.chats.size,
+        nightMsgs, nightLabel: d.nightFirst !== null ? `من ${minutesToLabel(d.nightFirst)} لـ ${minutesToLabel(d.nightLast)}` : '', salesBefore, salesAfter, shiftChats: d.shiftChats.size, outsideChats: d.outsideChats.size,
         replies: d.waits.length, medianReplyMin: waitMedian === null ? null : Math.round(waitMedian),
+        longestWaitMin: d.waits.length ? Math.round(Math.max(...d.waits)) : null,
         under5: d.waits.length ? Math.round(d.waits.filter(w => w <= 5).length * 100 / d.waits.length) : null,
         unreplied: d.unreplied,
         avgScore: scored.length ? Math.round(scored.reduce((s, c) => s + c.score, 0) / scored.length) : null,
@@ -1674,8 +1894,8 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     });
     const allChats = dayRows.flatMap(d => d.evaluatedChats);
     const scored = allChats.filter(c => c.scorable);
-    const worked = dayRows.filter(d => d.isWorkDay && d.salesMsgs);
-    const workDaysInRange = dayRows.filter(d => d.isWorkDay && !(d.isToday && d.statusCls === 'dim'));
+    const workRows = dayRows.filter(d => d.isWorkDay && !d.tags.some(t => t.kind === 'pending'));
+    const worked = workRows.filter(d => d.first !== null);
     const vCount = {};
     for (const c of allChats) for (const code of c.violations) vCount[code] = (vCount[code] || 0) + 1;
     const deals = {};
@@ -1683,22 +1903,32 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     const allWaits = [...rep.days.values()].flatMap(d => d.waits);
     const firstTimes = worked.map(d => d.first).filter(v => v !== null);
     const lastTimes = worked.filter(d => !d.isToday).map(d => d.last).filter(v => v !== null);
+    const sumOf = (rows, key) => rows.reduce((s, d) => s + (d[key] || 0), 0);
+    const countOf = (kind) => dayRows.filter(d => d.tags.some(t => t.kind === kind)).length;
+    const shiftHours = sumOf(workRows, 'shiftHours');
     out.push({
       accountId: rep.accountId, accountName: rep.accountName,
-      schedule: { start: sched.start || '10:00', end: sched.end || '19:00', startLabel: minutesToLabel(startMin), endLabel: minutesToLabel(endMin), workDays: workDays.map(i => WEEKDAY_NAMES[i]), enabled: sched.enabled !== false },
+      trackedFrom,
+      schedule: { startLabel: minutesToLabel(SHIFT_START_MIN), endLabel: minutesToLabel(SHIFT_END_MIN), workDays: COMPANY_SCHEDULE.workDays.map(i => WEEKDAY_NAMES[i]), offDays: ['الجمعة'] },
       totals: {
-        workDays: workDaysInRange.length, daysWorked: worked.length,
-        absentDays: workDaysInRange.filter(d => !d.salesMsgs).length,
-        lateDays: worked.filter(d => d.lateMin > ATTENDANCE_GRACE_MIN).length,
-        earlyDays: worked.filter(d => d.earlyMin > ATTENDANCE_GRACE_MIN).length,
+        workDays: workRows.length, daysWorked: worked.length,
+        absentDays: workRows.filter(d => d.absent).length,
+        bonusDays: countOf('bonus'), bonusMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'bonus')), 'earlyStartMin'),
+        overtimeDays: countOf('overtime'), overtimeMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'overtime')), 'overtimeMin'),
+        lateDays: countOf('late'), lateMin: sumOf(dayRows, 'lateMin'),
+        slackDays: countOf('slack'), slackMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'slack')), 'slackMin'),
+        earlyLeaveDays: countOf('early_leave'), earlyLeaveMin: sumOf(dayRows, 'earlyLeaveMin'),
+        offDaysWorked: dayRows.filter(d => !d.isWorkDay && d.first !== null).length,
+        activeHours: sumOf(workRows, 'activeHours'), neglectHours: sumOf(workRows, 'neglectHours'), shiftHours,
+        activePct: shiftHours ? Math.round(sumOf(workRows, 'activeHours') * 100 / shiftHours) : null,
+        shiftChats: sumOf(dayRows, 'shiftChats'), outsideChats: sumOf(dayRows, 'outsideChats'),
         avgFirst: firstTimes.length ? minutesToLabel(Math.round(firstTimes.reduce((a, b) => a + b, 0) / firstTimes.length)) : '—',
         avgLast: lastTimes.length ? minutesToLabel(Math.round(lastTimes.reduce((a, b) => a + b, 0) / lastTimes.length)) : '—',
-        salesMsgs: dayRows.reduce((s, d) => s + d.salesMsgs, 0), salesVoices: dayRows.reduce((s, d) => s + d.salesVoices, 0),
-        customerMsgs: dayRows.reduce((s, d) => s + d.customerMsgs, 0),
+        salesMsgs: sumOf(dayRows, 'salesMsgs'), salesVoices: sumOf(dayRows, 'salesVoices'), customerMsgs: sumOf(dayRows, 'customerMsgs'),
         chats: new Set([...rep.days.values()].flatMap(d => [...d.chats])).size,
         medianReplyMin: median(allWaits) === null ? null : Math.round(median(allWaits)),
         under5: allWaits.length ? Math.round(allWaits.filter(w => w <= 5).length * 100 / allWaits.length) : null,
-        unreplied: dayRows.reduce((s, d) => s + d.unreplied, 0),
+        unreplied: sumOf(dayRows, 'unreplied'),
         evaluated: allChats.length, scored: scored.length,
         avgScore: scored.length ? Math.round(scored.reduce((s, c) => s + c.score, 0) / scored.length) : null,
         critical: allChats.filter(c => c.critical).length,
@@ -1714,7 +1944,8 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   }
   out.sort((a, b) => (b.totals.salesMsgs - a.totals.salesMsgs));
   return {
-    success: true, period, periodLabel: PERIOD_LABELS[period],
+    success: true, period, periodLabel: PERIOD_LABELS[period], singleRep: Boolean(accountId),
+    policy: { start: minutesToLabel(SHIFT_START_MIN), end: minutesToLabel(SHIFT_END_MIN), offDay: 'الجمعة', graceMin: ATTENDANCE_GRACE_MIN, idleGapMin: IDLE_GAP_MIN },
     from: startIso, to: endIso, fromLabel: formatCairoDateTime(new Date(startMs)), toLabel: formatCairoDateTime(new Date(endMs)),
     generatedAt: formatCairoDateTime(new Date()), days, reps: out
   };
@@ -1739,6 +1970,8 @@ module.exports = {
   shiftDateByDays,
   getChatsList,
   getChatMessages,
+  findChatsByPhone,
+  getFullChat,
   getLatestMessageIds,
   getNewMessagesSince,
   getRecentSalesSeenUpdates,
