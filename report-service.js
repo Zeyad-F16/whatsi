@@ -1668,6 +1668,28 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   ]);
   const textRows = messages.filter(keep);
   const voiceRows = audioRows.filter(keep);
+
+  // نفس أرقام الموقع: الإحصائيات والليدات/الفولو أب وسرعة الرد وتطور التقييم
+  const monthKey = db.getLocalDateString(new Date()).slice(0, 7);
+  const [periodStats, leadContacts, monthlyScores, seenRows] = await Promise.all([
+    db.getTodayStats(null, null, period).catch(() => ({ perAccount: {} })),
+    db.getLeadFollowupContacts(null, null, period).catch(() => ({ leads: [], followups: [] })),
+    db.getMonthlySalesScores(monthKey, accountId || null).catch(() => []),
+    db.getPrisma().$queryRaw(Prisma.sql`SELECT account_id, chat_id, unread_count FROM sales_chat_seen WHERE unread_count > 0`).catch(() => [])
+  ]);
+  const unreadByChat = new Map();
+  for (const row of seenRows) {
+    const id = String(row.chat_id || '').trim().replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '');
+    unreadByChat.set(`${row.account_id || 'unknown'}\u0000${id}`, Number(row.unread_count) || 0);
+  }
+  const speedMetrics = buildResponseMetrics(textRows, voiceRows, {
+    periodStart: startMs, periodEnd: Math.min(endMs, nowMs), now: nowMs,
+    observationHours: Math.max(24, Math.round((Math.min(endMs, nowMs) - startMs) / 3600000)),
+    schedules: getAccountScheduleMapSync(), unreadByChat
+  });
+  const countBy = list => list.reduce((m, c) => (excluded.has(String(c.customerPhone || '').replace(/\D/g, '')) ? m : (m[c.accountId] = (m[c.accountId] || 0) + 1, m)), {});
+  const leadsByAcc = countBy(leadContacts.leads || []);
+  const followupsByAcc = countBy(leadContacts.followups || []);
   const accountsList = await loadAccounts().catch(() => []);
   const accountNameById = new Map((accountsList || []).map(a => [a.id, a.name]));
   const firstActivity = await db.getAccountsFirstActivity().catch(() => new Map());
@@ -1781,7 +1803,15 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     critical: violationCodes(c).some(code => CRITICAL.has(code)) || c.qc?.priceCorrect === false,
     nextStep: c.qc?.nextStep && c.qc.nextStep.defined ? (c.qc.nextStep.description || '') : '',
     conduct: (c.qc?.conduct?.flags || []).map(f => ({ type: f.type, severity: f.severity, quote: f.quote, explanation: f.explanation })),
-    summary: c.qc?.brief || c.qc?.summary || ''
+    summary: c.qc?.brief || c.qc?.summary || '',
+    fullSummary: c.qc?.summary || '',
+    allViolations: (Array.isArray(c.qc?.violations) ? c.qc.violations : []).filter(v => v && v.code).map(v => ({ code: v.code, time: v.time || '', quote: v.quote || '', quoteFrom: v.quoteFrom || 'sales', explanation: v.explanation || '', betterReply: v.betterReply || '' })),
+    unansweredQuestions: (c.qc?.unansweredQuestions || []).filter(q => q.status !== 'answered').map(q => ({ question: q.question, status: q.status, inPlaybook: Boolean(q.inPlaybook) })),
+    nextStepDue: c.qc?.nextStep && c.qc.nextStep.defined ? (c.qc.nextStep.due || '') : '',
+    noNextStep: Boolean(c.qc && c.qc.evidenceStatus !== 'insufficient' && !(c.qc.nextStep && c.qc.nextStep.defined)),
+    priceQuoted: c.qc?.priceQuoted || '',
+    priceCorrect: c.qc?.priceCorrect ?? null,
+    strengths: Array.isArray(c.qc?.strengths) ? c.qc.strengths.filter(Boolean) : []
   });
 
   const out = [];
@@ -1986,6 +2016,23 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
       questions: (questions || []).filter(q => q.accountId === rep.accountId).map(q => ({ customer: q.customer, question: q.question, status: q.status, salesReply: q.salesReply, inPlaybook: q.inPlaybook })),
       textAbuse: buildTextAbuseEvidence(textRows.filter(r => r.account_id === rep.accountId)),
       voiceAbuse: buildAudioEvidence(voiceRows.filter(r => r.account_id === rep.accountId)).filter(a => a.abusive).map(a => ({ time: a.time, sender: a.sender, customerName: a.customerName, transcript: a.transcript })),
+      voices: buildAudioEvidence(voiceRows.filter(r => r.account_id === rep.accountId))
+        .sort((a, b) => Number(Boolean(b.abusive)) - Number(Boolean(a.abusive)) || String(a.timestamp).localeCompare(String(b.timestamp)))
+        .map(a => ({ time: a.time, sender: a.sender, customerName: a.customerName, customerPhone: a.customerPhone, durationSec: a.durationSec, transcript: a.transcript, tone: a.tone, abuseLabel: a.abuseLabel, abuseReason: a.abuseReason, abusive: Boolean(a.abusive) })),
+      stats: {
+        chats: periodStats.perAccount?.[rep.accountId]?.chats || 0,
+        totalMessages: periodStats.perAccount?.[rep.accountId]?.totalMessages || 0,
+        salesMessages: periodStats.perAccount?.[rep.accountId]?.salesMessages || 0,
+        customerMessages: periodStats.perAccount?.[rep.accountId]?.customerMessages || 0,
+        leads: leadsByAcc[rep.accountId] || 0,
+        followups: followupsByAcc[rep.accountId] || 0
+      },
+      speed: speedMetrics.perAccount?.[rep.accountId] || null,
+      monthly: (monthlyScores || []).filter(r => r.account_id === rep.accountId).map(r => ({
+        date: String(r.score_date instanceof Date ? db.getLocalDateString(r.score_date) : r.score_date).slice(0, 10),
+        score: Number(r.overall_score) || 0, leads: Number(r.lead_count) || 0, followups: Number(r.followup_count) || 0,
+        conversations: Number(r.conversation_count) || 0, improvement: r.improvement || ''
+      })),
       days: dayRows
     });
   }

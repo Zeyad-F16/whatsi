@@ -23,6 +23,22 @@
   const CONDUCT = { excessive_joking: 'هزار زيادة عن اللزوم', personal: 'كلام شخصي برة الشغل', side_deal: 'فلوس أو اتفاق من برة الشركة',
     badmouthing: 'بيتكلم وحش عن الشركة', suspicious: 'حاجة غريبة تستاهل مراجعة' };
   const SEVERITY = { high: 'خطير', medium: 'متوسط', low: 'بسيط' };
+  const TRAINING = {
+    V01: 'يفهم الطالب واحتياجه الأول قبل ما يعرض باقة', V02: 'يسأل سؤال واحد في المرة ويسمع للآخر',
+    V03: 'ميتكلمش عن المكاتب التانية خالص', V04: 'يحتوي الاعتراض بدل ما يجادل', V05: 'ميوعدش بحاجة مش مكتوبة في الـ Playbook',
+    V06: 'ميضغطش على الطالب عشان يقفل', V07: 'يقفل كل شات بخطوة جاية وميعاد محدد', V08: 'كل متابعة تبقى فيها معلومة أو قيمة جديدة',
+    V09: 'يوصل لصاحب القرار (ولي الأمر) بدري', V10: 'يتعامل بإنسانية مش بأسلوب الاستمارات', V11: 'يختصر ويوصل المعلومة على قد السؤال',
+    V12: 'يوضح الفلوس والعقد بشفافية كاملة', V13: 'ميعرضش النظام القديم (منحة جزئية/دفع سنوي)', V14: 'يرد على كل سؤال صريح أو يلتزم بميعاد رد',
+    V15: 'يلتزم بأسلوب محترم في الكلام', V16: 'يحفظ أسماء الباقات وأسعارها صح (5,000 / 10,000 / 15,000)', V17: 'يراجع شروط المنحة الممولة بالكامل'
+  };
+  const secs = v => {
+    if (v === null || v === undefined) return '—';
+    const m = Math.round(Number(v) / 60);
+    if (Number(v) < 60) return `${Math.round(Number(v))} ثانية`;
+    if (m < 60) return `${m} د`;
+    const h = Math.floor(m / 60);
+    return h < 24 ? `${h} س${m % 60 ? ` ${m % 60} د` : ''}` : `${Math.floor(h / 24)} يوم${h % 24 ? ` ${h % 24} س` : ''}`;
+  };
   const Q_STATUS = { no_reply: 'محدش رد', unable: 'السيلز مكنش عارف', wrong: 'إجابة غلط', vague: 'رد عام مش إجابة', answered: 'اتجاوب' };
 
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -108,6 +124,8 @@
       </table>`;
     return `
       <div class="policy">🕘 مواعيد الشغل الرسمية: <b>من ${esc(data.policy.start)} لـ ${esc(data.policy.end)}</b> · <b>${esc(data.policy.offDay)} إجازة</b> · كل المواعيد بتوقيت القاهرة، واليوم بيبدأ 12 ص.</div>
+      <h2>أرقام الفترة${single ? '' : ' (الفريق كله)'}</h2>
+      ${statsKpis(['chats', 'totalMessages', 'salesMessages', 'customerMessages', 'leads', 'followups'].reduce((o, k) => (o[k] = reps.reduce((n, r) => n + ((r.stats || {})[k] || 0), 0), o), {}))}
       <h2>1) الحضور والحساب${single ? '' : ' لكل سيلز'}</h2>
       ${single ? payCards(reps[0].totals) : payTable(reps)}
       <h2>2) هل كان شغال فعلًا جوه الشيفت؟</h2>
@@ -197,8 +215,12 @@
   function dealsSection(rep) {
     const chats = rep.days.flatMap(d => d.evaluatedChats);
     const chips = DEALS.map(d => `<div class="deal-chip"><b class="score ${d.cls === 'dim' ? '' : d.cls}">${rep.totals.deals[d.key] || 0}</b><span>${d.title}</span></div>`).join('');
-    const hot = chats.filter(c => c.deal && ['committed', 'waiting_family', 'backed_out', 'no_money'].includes(c.deal.status))
-      .sort((a, b) => ['committed', 'waiting_family', 'backed_out', 'no_money'].indexOf(a.deal.status) - ['committed', 'waiting_family', 'backed_out', 'no_money'].indexOf(b.deal.status) || (b.deal.probability || 0) - (a.deal.probability || 0));
+    const order = DEALS.map(d => d.key);
+    const hot = chats.filter(c => c.deal && order.includes(c.deal.status))
+      .sort((a, b) => order.indexOf(a.deal.status) - order.indexOf(b.deal.status) || (b.deal.probability || 0) - (a.deal.probability || 0));
+    const committed = chats.filter(c => c.deal && c.deal.status === 'committed');
+    const value = committed.reduce((s, c) => s + (PACKAGES[c.package]?.price || 0), 0);
+    const byPkg = key => committed.filter(c => c.package === key).length;
     const rows = hot.map(c => {
       const g = DEAL_BY_KEY[c.deal.status] || { title: c.deal.status, cls: 'dim' };
       return `<tr>
@@ -210,7 +232,8 @@
       </tr>`;
     }).join('');
     return `<h3>الصفقات</h3><div class="deal-chips">${chips}</div>
-      ${hot.length ? `<table><thead><tr><th>الطالب</th><th>الموقف</th><th>الباقة</th><th>السبب / العائق</th><th>الخطوة الجاية</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="empty">مفيش صفقات قريبة من القفل أو معلّقة في الفترة دي.</p>'}`;
+      ${committed.length ? `<p class="note">💰 قيمة الديلز شبه المقفولة: <b>${value.toLocaleString('en-US')} جنيه</b> — الانطلاق ${byPkg('launch')} · التميز ${byPkg('excellence')} · المتكاملة ${byPkg('integrated')}</p>` : ''}
+      ${hot.length ? `<table><thead><tr><th>الطالب</th><th>الموقف</th><th>الباقة</th><th>السبب / العائق</th><th>الخطوة الجاية</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="empty">مفيش صفقات في الفترة دي.</p>'}`;
   }
 
   function issuesSection(rep) {
@@ -248,7 +271,7 @@
     if (!rep.questions.length) return '';
     return `<h3>أسئلة طلاب ملهاش إجابة صح</h3>
       <table><thead><tr><th>الطالب</th><th>السؤال</th><th>اللي حصل</th><th>رد السيلز</th></tr></thead><tbody>
-      ${rep.questions.map(q => `<tr><td>${esc(q.customer)}</td><td>${esc(q.question)}</td><td><span class="pill ${q.status === 'wrong' || q.status === 'no_reply' ? 'bad' : 'warn'}">${Q_STATUS[q.status] || esc(q.status)}</span></td><td><small>${esc(q.salesReply || '—')}</small></td></tr>`).join('')}
+      ${rep.questions.map(q => `<tr><td>${esc(q.customer)}</td><td>${esc(q.question)}</td><td><span class="pill ${q.status === 'wrong' || q.status === 'no_reply' ? 'bad' : 'warn'}">${Q_STATUS[q.status] || esc(q.status)}</span></td><td><small>${esc(q.salesReply || '—')}</small>${q.inPlaybook ? '' : '<br><small class="muted">الإجابة مش موجودة في الـ Playbook</small>'}</td></tr>`).join('')}
       </tbody></table>`;
   }
 
@@ -260,7 +283,7 @@
       <div class="day-block">
         <div class="day-title"><b>${esc(d.weekday)} ${fmtDate(d.date)}</b>
           <span>${d.evaluatedChats.length} شات · متوسط الدرجة <span class="score ${band(d.avgScore)}">${d.avgScore ?? '—'}</span>${d.critical ? ` · <span class="score bad">${d.critical} غلطة خطيرة</span>` : ''}</span></div>
-        <table><thead><tr><th>الطالب</th><th>الدرجة</th><th>وصل لـ</th><th>الصفقة</th><th>الملاحظات</th></tr></thead><tbody>
+        <table><thead><tr><th style="width:14%">الطالب</th><th style="width:7%">الدرجة</th><th style="width:12%">وصل لـ</th><th style="width:11%">الصفقة</th><th>التقييم بالتفصيل</th></tr></thead><tbody>
         ${d.evaluatedChats.map(c => {
           const g = c.deal && DEAL_BY_KEY[c.deal.status];
           const problems = c.violations.map(code => `<span class="pill ${CRITICAL.has(code) ? 'bad' : 'warn'}">${esc(VIOLATIONS[code] || code)}</span>`).join(' ');
@@ -269,11 +292,130 @@
             <td class="num">${c.scorable ? `<span class="score ${band(c.score)}">${c.score}</span>` : '<small>كلام قليل</small>'}</td>
             <td><small>${esc(STAGES[c.stage] || '—')}</small>${c.package ? `<br><small>📦 ${pkg(c.package)}</small>` : ''}</td>
             <td>${g ? `<span class="pill ${g.cls}">${g.title}</span>` : '<small>—</small>'}</td>
-            <td>${problems || '<small>مفيش أخطاء</small>'}${c.summary ? `<br><small>${esc(c.summary)}</small>` : ''}</td>
+            <td class="cd">${chatDetails(c) || '<small>مفيش أخطاء</small>'}</td>
           </tr>`;
         }).join('')}
         </tbody></table>
       </div>`).join('');
+  }
+
+  // ── أرقام الفترة (نفس اللي فوق في الموقع)
+  function statsKpis(st) {
+    if (!st) return '';
+    return `<div class="kpis">
+      ${kpi(st.chats, 'إجمالي المحادثات')}
+      ${kpi(st.totalMessages, 'إجمالي الرسايل')}
+      ${kpi(st.salesMessages, 'رسايل السيلز')}
+      ${kpi(st.customerMessages, 'رسايل الطلاب')}
+      ${kpi(st.leads, 'ليدات جديدة (أول تواصل على الإطلاق)', 'good')}
+      ${kpi(st.followups, 'متابعات / فولو أب (طلاب كان ليهم شات قبل كده)')}
+    </div>`;
+  }
+
+  // ── رأي المدقق: بيعمل كويس / محتاج يتصلح / يتدرب على + مؤشرات الجودة
+  function auditorSection(rep) {
+    const chats = rep.days.flatMap(d => d.evaluatedChats);
+    if (!chats.length) return '';
+    const strengths = [];
+    for (const c of [...chats].filter(c => c.scorable).sort((a, b) => b.score - a.score)) {
+      for (const st of c.strengths || []) if (!strengths.includes(st) && strengths.length < 3) strengths.push(st);
+    }
+    const top = (rep.totals.topViolations || []).slice(0, 3);
+    const training = top.map(v => TRAINING[v.code]).filter(Boolean);
+    const unansweredChats = chats.filter(c => (c.unansweredQuestions || []).length).length;
+    const noNext = chats.filter(c => c.noNextStep).length;
+    const wrongPrices = chats.filter(c => c.priceCorrect === false).length;
+    const packages = {};
+    for (const c of chats) if (c.package) packages[c.package] = (packages[c.package] || 0) + 1;
+    const pk = Object.entries(packages).map(([k, n]) => `${PACKAGES[k]?.name || k}: ${n}`).join(' · ') || 'معرضش باقات';
+    return `<h3>رأي المدقق</h3>
+      <div class="kpis">
+        ${kpi(unansweredChats, 'شات فيه سؤال من غير رد', unansweredChats ? 'warn' : 'good')}
+        ${kpi(noNext, 'شات خلص من غير خطوة جاية', noNext ? 'warn' : 'good')}
+        ${kpi(wrongPrices, 'شات فيه سعر أو باقة غلط', wrongPrices ? 'bad' : 'good')}
+        ${kpi(esc(pk), 'الباقات اللي اتعرضت')}
+      </div>
+      <div class="aud-grid">
+        <div class="aud-box good"><h4>👍 بيعمل كويس</h4>${strengths.length ? `<ul>${strengths.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '<p class="empty">—</p>'}</div>
+        <div class="aud-box bad"><h4>🔧 محتاج يتصلح</h4>${top.length ? `<ul>${top.map(v => `<li>${esc(VIOLATIONS[v.code] || v.code)} <small>(${v.count} مرة)</small></li>`).join('')}</ul>` : '<p class="empty">مفيش مشاكل متكررة</p>'}</div>
+        <div class="aud-box"><h4>🎯 يتدرب على</h4>${training.length ? `<ul>${training.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '<p class="empty">—</p>'}</div>
+      </div>`;
+  }
+
+  // ── سرعة الرد (نفس تاب سرعة الرد)
+  function speedSection(rep) {
+    const acc = rep.speed;
+    if (!acc) return '';
+    const all = [acc.firstReply, acc.repeatedReplies].filter(Boolean);
+    const count = all.reduce((n, x) => n + (x.count || 0), 0);
+    const buckets = [0, 1, 2, 3].map(i => all.reduce((n, x) => n + ((x.buckets || [])[i] || 0), 0));
+    const typical = acc.firstReply?.medianSeconds ?? acc.repeatedReplies?.medianSeconds ?? null;
+    const fastPct = count ? Math.round(buckets[0] * 100 / count) : null;
+    const labels = ['أقل من 5 دقايق', '5 – 30 دقيقة', '30 – 60 دقيقة', 'أكتر من ساعة'];
+    const cls = ['good', 'info', 'warn', 'bad'];
+    const pendingRows = (acc.pending || []).map(p => `<tr>
+        <td class="num">${p.seconds < 60 ? 'جديدة' : `${p.lowerBound ? '+' : ''}${secs(p.seconds)}`}</td>
+        <td><b>${esc(p.customerName || p.customerPhone || 'طالب')}</b>${p.customerName && p.customerPhone ? `<br><small class="ltr">${esc(p.customerPhone)}</small>` : ''}</td>
+        <td><span class="pill ${p.unseen ? 'bad' : 'warn'}">${p.unseen ? 'متفتحتش' : 'اتقرت ومتردش'}</span>${p.unseen && p.unreadCount > 1 ? ` <small>${p.unreadCount} رسايل</small>` : ''}</td>
+        <td><small>«${esc(p.lastMessage || '...')}»</small></td>
+      </tr>`).join('');
+    return `<h3>سرعة الرد</h3>
+      <p class="note">الوقت بيتحسب جوه مواعيد الشغل بس، الليل والإجازات مش بيتحسبوا تأخير. الهدف: الرد في أقل من 5 دقايق.</p>
+      <div class="kpis">
+        ${kpi(secs(typical), 'بيرد عادةً في', typical === null ? '' : typical <= 300 ? 'good' : typical <= 1800 ? 'warn' : 'bad')}
+        ${kpi(fastPct === null ? '—' : `${fastPct}%`, 'من الردود في أقل من 5 دقايق')}
+        ${kpi(count, 'رد في الفترة')}
+        ${kpi(acc.pendingSalesReplyCount || 0, `طالب مستني رد${acc.pendingSalesReplyCount ? ` · ${acc.pendingUnseenCount} متفتحتش · ${acc.pendingSeenCount} اتقرت ومتردش` : ''}`, acc.pendingSalesReplyCount ? 'bad' : 'good')}
+      </div>
+      ${count ? `<table class="compact"><thead><tr>${labels.map(l => `<th>${l}</th>`).join('')}</tr></thead>
+        <tbody><tr>${buckets.map((n, i) => `<td class="num"><span class="score ${n ? cls[i] : ''}">${n}</span> <small>${count ? Math.round(n * 100 / count) : 0}%</small></td>`).join('')}</tr></tbody></table>` : ''}
+      ${pendingRows ? `<h4 class="sub">طلاب مستنيين رد${acc.oldestPendingSeconds ? ` (أقدمهم من ${secs(acc.oldestPendingSeconds)})` : ''}</h4>
+        <table><thead><tr><th style="width:12%">مستني من</th><th style="width:22%">الطالب</th><th style="width:16%">الحالة</th><th>آخر رسالة منه</th></tr></thead><tbody>${pendingRows}</tbody></table>` : '<p class="empty">✅ مفيش طالب مستني رد</p>'}`;
+  }
+
+  // ── الفويسات كلها بالتفريغ (المسيء الأول)
+  function voicesSection(rep) {
+    const list = rep.voices || [];
+    if (!list.length) return '';
+    const abusive = list.filter(v => v.abusive).length;
+    const rows = list.map(v => `<tr class="${v.abusive ? 'row-bad' : ''}">
+        <td class="num"><small>${esc(v.time)}</small></td>
+        <td>${v.sender === 'sales' ? '👔 السيلز' : '👤 الطالب'}</td>
+        <td><b>${esc(v.customerName || '')}</b>${v.customerPhone ? `<br><small class="ltr">${esc(v.customerPhone)}</small>` : ''}</td>
+        <td class="num">${v.durationSec ? `${v.durationSec} ث` : '—'}</td>
+        <td><span class="pill ${v.abusive ? 'bad' : 'dim'}">${esc(v.abuseLabel || 'غير مصنّف')}</span>${v.abuseReason ? `<br><small>${esc(v.abuseReason)}</small>` : ''}</td>
+        <td><small>${v.transcript ? esc(v.transcript) : '<i>لسه متفرغش</i>'}</small>${v.tone ? `<br><small class="muted">نبرة الصوت: ${esc(v.tone)}</small>` : ''}</td>
+      </tr>`).join('');
+    return `<h3>الفويسات (${list.length})${abusive ? ` <span class="pill bad">🚨 ${abusive} مسيء</span>` : ''}</h3>
+      <table class="voices"><thead><tr><th style="width:11%">الوقت</th><th style="width:9%">من</th><th style="width:14%">الطالب</th><th style="width:6%">المدة</th><th style="width:14%">التصنيف</th><th>التفريغ</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  // ── تطور التقييم اليومي في الشهر
+  function monthlySection(rep) {
+    const list = rep.monthly || [];
+    if (!list.length) return '';
+    return `<h3>تطور التقييم (الشهر ده)</h3>
+      <table><thead><tr><th style="width:11%">اليوم</th><th style="width:9%">الدرجة</th><th style="width:8%">ليدات</th><th style="width:8%">فولو أب</th><th style="width:8%">محادثات</th><th>أهم حاجة يتحسن فيها</th></tr></thead><tbody>
+      ${list.map(r => `<tr><td>${fmtDate(r.date)}</td><td class="num"><span class="score ${band(r.score)}">${r.score}</span></td><td class="num">${r.leads}</td><td class="num">${r.followups}</td><td class="num">${r.conversations}</td><td><small>${esc(r.improvement || '—')}</small></td></tr>`).join('')}
+      </tbody></table>`;
+  }
+
+  // ── تفاصيل الشات زي كارت الموقع: المشكلة + قال إيه + ليه غلط + كان المفروض يقول
+  function chatDetails(c) {
+    const parts = [];
+    if (c.fullSummary || c.summary) parts.push(`<div class="cd-sum">${esc(c.fullSummary || c.summary)}</div>`);
+    if (c.package) parts.push(`<div>📦 ${pkg(c.package)}${c.priceQuoted ? ` — السيلز قال: «${esc(c.priceQuoted)}»` : ''}${c.priceCorrect === false ? ' <span class="pill bad">السعر/الباقة غلط</span>' : ''}</div>`);
+    for (const v of c.allViolations || []) {
+      parts.push(`<div class="cd-v ${CRITICAL.has(v.code) ? 'critical' : ''}"><b>⚠️ ${esc(VIOLATIONS[v.code] || v.code)}</b>${v.time ? ` <small>${esc(v.time)}</small>` : ''}
+        ${v.quote ? `<div>${v.quoteFrom === 'customer' ? '👤 الطالب سأل' : '👔 السيلز قال'}: «${esc(v.quote)}»</div>` : ''}
+        ${v.explanation ? `<div class="muted">${esc(v.explanation)}</div>` : ''}
+        ${v.betterReply ? `<div class="better">✅ كان المفروض يقول: «${esc(v.betterReply)}»</div>` : ''}</div>`);
+    }
+    if ((c.unansweredQuestions || []).length) parts.push(`<div><b>أسئلة ما اتجاوبتش:</b> ${c.unansweredQuestions.map(q => `«${esc(q.question)}» (${Q_STATUS[q.status] || esc(q.status)}${q.inPlaybook ? '' : '، الإجابة مش في الـ Playbook'})`).join(' · ')}</div>`);
+    if (c.nextStep) parts.push(`<div>✅ الخطوة الجاية: ${esc(c.nextStep)}${c.nextStepDue ? ` (${esc(c.nextStepDue)})` : ''}</div>`);
+    else if (c.noNextStep) parts.push(`<div><span class="pill bad">الشات خلص من غير خطوة جاية</span></div>`);
+    if ((c.strengths || []).length) parts.push(`<div class="good-t">👍 ${c.strengths.map(esc).join(' · ')}</div>`);
+    return parts.join('');
   }
 
   function repPage(rep) {
@@ -284,6 +426,8 @@
           <small>الشيفت: من ${rep.schedule.startLabel} لـ ${rep.schedule.endLabel} · ${esc(rep.schedule.offDays.join('، '))} إجازة · اشتغل ${t.daysWorked} من ${t.workDays} يوم عمل${rep.trackedFrom && rep.trackedFrom > (rep.periodStart || '') ? ` · المراقبة بدأت ${fmtDate(rep.trackedFrom)}` : ''}</small></div>
         <div class="score-badge"><b>${t.avgScore ?? '—'}</b><span>${bandLabel(t.avgScore)}</span></div>
       </div>
+      <h3>أرقام الفترة</h3>
+      ${statsKpis(rep.stats)}
       <h3>الحساب</h3>
       ${payCards(t)}
       ${alertsSection(rep)}
@@ -306,9 +450,14 @@
         ${kpi(t.outsideChats, 'شات اتكلم فيه برة مواعيد العمل', t.outsideChats ? 'ot' : '')}
       </div>
       ${outsideTable(rep) || '<p class="note">مشتغلش برة مواعيد العمل في الفترة دي.</p>'}
+      <h2 class="sec q">⭐ جودة البيع</h2>
+      ${auditorSection(rep)}
       ${dealsSection(rep)}
       ${issuesSection(rep)}
       ${questionsSection(rep)}
+      ${speedSection(rep)}
+      ${monthlySection(rep)}
+      ${voicesSection(rep)}
       ${dailyChats(rep)}
     </section>`;
   }

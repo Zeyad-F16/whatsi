@@ -167,3 +167,24 @@ tr.day-start td { border-top: 2px solid #94a3b8; }
 .kpi.bonus b { color: #0369a1; }
 h2.sec { margin-top: 18px; padding-inline-start: 10px; border-inline-start: 4px solid #10b981; font-size: 16px; }
 h2.sec.ot { border-inline-start-color: #7e22ce; }
+
+/* أقسام مضافة من الموقع */
+h2.sec.q { border-inline-start-color: #0369a1; }
+h4.sub { margin: 10px 0 6px; font-size: 12.5px; }
+.aud-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0 12px; }
+.aud-box { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; break-inside: avoid; }
+.aud-box h4 { margin: 0 0 4px; font-size: 12px; }
+.aud-box ul { margin: 0; padding-inline-start: 16px; font-size: 11px; line-height: 1.6; }
+.aud-box.good { border-color: #bbf7d0; background: #f0fdf4; }
+.aud-box.bad { border-color: #fecaca; background: #fef2f2; }
+table.compact td, table.compact th { text-align: center; }
+table.voices td { vertical-align: top; }
+tr.row-bad td { background: #fef2f2; }
+.muted { color: #64748b; }
+td.cd { font-size: 10.5px; line-height: 1.55; }
+td.cd > div { margin-bottom: 4px; }
+.cd-sum { color: #334155; }
+.cd-v { border-inline-start: 3px solid #f59e0b; padding-inline-start: 6px; }
+.cd-v.critical { border-inline-start-color: #dc2626; }
+.cd .better { color: #15803d; }
+.good-t { color: #15803d; }
