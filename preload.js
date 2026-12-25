@@ -805,11 +805,12 @@ async function onMsgModel(model, options = {}) {
 // سحب السجل القديم بالراحة زي ما إنسان بيقلّب في الشاتات، مش دفعة واحدة سريعة.
 const HISTORY_STEP_DELAY_MS = 3000;
 const HISTORY_CHAT_DELAY_MS = 8000;
-const HISTORY_MAX_ROUNDS_PER_CHAT = 20; // كل جولة ≈ 50 رسالة → حتى ~1000 رسالة للشات
+const HISTORY_MAX_ROUNDS_PER_CHAT = 200; // كل جولة ≈ 50 رسالة → الشات كله من أوله (لحد ~10,000 رسالة)
 let historyBackfillRunning = false;
 let historyBackfillTimer = null;
 
-function historyDoneKey() { return `__whatsiHistoryDone:${accountId || 'account-default'}`; }
+// v2: السحب الكامل من أول الشات (النسخة الأولى كانت بتقف عند ~1000 رسالة، فلازم تتعاد مرة)
+function historyDoneKey() { return `__whatsiHistoryDone:v2:${accountId || 'account-default'}`; }
 
 function reportHistoryProgress(progress) {
   ipcRenderer.send('history-backfill-progress', { accountId, accountName, ...progress });
@@ -843,9 +844,15 @@ async function backfillHistory(force = false) {
     const chats = (ChatCollection.getModelsArray?.() || ChatCollection.models || [])
       .filter(chat => !isNonCustomerChat(serializeWhatsAppId(safeModelValue(chat, 'id'))));
     let loadedMessages = 0;
-    reportHistoryProgress({ status: 'running', done: 0, total: chats.length, messages: 0 });
+    // نفتكر الشاتات اللي خلصت عشان لو البرنامج اتقفل في النص نكمل من مكان ما وقفنا
+    const progressKey = `__whatsiHistoryChats:v2:${accountId}`;
+    let doneChats = new Set();
+    try { doneChats = new Set(JSON.parse(localStorage.getItem(progressKey) || '[]')); } catch (_) {}
+    reportHistoryProgress({ status: 'running', done: doneChats.size, total: chats.length, messages: 0 });
     for (let index = 0; index < chats.length; index++) {
       const chat = chats[index];
+      const chatKey = serializeWhatsAppId(safeModelValue(chat, 'id'));
+      if (chatKey && doneChats.has(chatKey)) continue;
       for (let round = 0; round < HISTORY_MAX_ROUNDS_PER_CHAT; round++) {
         const msgs = chat.msgs;
         const models = msgs?.getModelsArray?.() || [];
@@ -863,6 +870,10 @@ async function backfillHistory(force = false) {
       const all = chat.msgs?.getModelsArray?.() || [];
       for (let i = 0; i < all.length; i += 25) {
         await Promise.all(all.slice(i, i + 25).map(model => onMsgModel(model, { allowRemoteLookup: false })));
+      }
+      if (chatKey) {
+        doneChats.add(chatKey);
+        try { localStorage.setItem(progressKey, JSON.stringify([...doneChats])); } catch (_) {}
       }
       if ((index + 1) % 5 === 0 || index === chats.length - 1) {
         reportHistoryProgress({ status: 'running', done: index + 1, total: chats.length, messages: loadedMessages });

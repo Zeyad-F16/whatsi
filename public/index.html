@@ -846,6 +846,10 @@
               <span class="tb-icon">⏰</span>
               <span>مواعيد وساعات العمل</span>
             </button>
+            <button class="toolbar-btn" onclick="openSettingsModal()" title="أرقام المدير والفريق اللي شاتاتها متتقيّمش ومتظهرش في التقارير">
+              <span class="tb-icon">🛡️</span>
+              <span>الأرقام المستبعدة</span>
+            </button>
             <button class="toolbar-btn" onclick="testGeminiConnection()" title="فحص اتصال Gemini">
               <span class="tb-icon">⚡</span>
               <span>فحص اتصال Gemini</span>
@@ -1065,12 +1069,12 @@
     <div class="modal-backdrop" onclick="closeSettingsModal()"></div>
     <div class="modal-content modal-medium">
       <div class="modal-header">
-        <h3 id="settings-modal-title">🛡️ أرقام موظفي الفريق المستبعدة</h3>
+        <h3 id="settings-modal-title">🛡️ الأرقام المستبعدة (المدير والفريق)</h3>
         <button class="modal-close" onclick="closeSettingsModal()">✕</button>
       </div>
       <div class="modal-body">
-        <p class="modal-intro">أدخل أرقام هواتف موظفي المبيعات أو الإدارة لاستبعاد محادثاتهم الداخلية بالكامل من الإحصائيات وعدم اعتبارهم عملاء أو ليدات.</p>
-        <label class="input-label" for="excluded-phones-input">أرقام الهواتف (رقم في كل سطر أو مفصولة بفواصل):</label>
+        <p class="modal-intro">أي شات مع رقم من دول بيتشال من كل حاجة: مش بيتقيّم، ومش بيتحسب في الإحصائيات والليدات والفولو أب والمواعيد وتقرير الـ PDF، ومش بيظهر في البحث. الرسايل نفسها مش بتتمسح، فلو شلت الرقم من هنا كل حاجة ترجع تظهر.</p>
+        <label class="input-label" for="excluded-phones-input">رقم في كل سطر (01… أو +20…)، أو الـ ID بتاع الشات لو رقمه مش ظاهر (زي 1891…@lid):</label>
         <textarea id="excluded-phones-input" rows="6" placeholder="مثال:&#10;01012345678&#10;01123456789&#10;+201234567890" class="modal-textarea" dir="ltr"></textarea>
       </div>
       <div class="modal-footer">

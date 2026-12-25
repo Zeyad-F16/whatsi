@@ -122,28 +122,62 @@
       ${compare}
       <p class="note">
         • <b>بونص:</b> وقت الشغل الفعلي قبل 10 ص (من 6 ص). • <b>أوفر تايم:</b> وقت الشغل الفعلي بعد 6 م، أو بعد 12 بالليل، أو يوم الجمعة.
-        • <b>وقت الشغل الفعلي:</b> الرسايل اللي بينها أقل من 15 دقيقة تتحسب شغل متصل، والفترات الفاضية مش بتتحسب.
+        • <b>وقت الشغل الفعلي:</b> الرسايل اللي بينها 15 دقيقة أو أقل تتحسب شغل متصل، ومدتها من أول رسالة لآخر رسالة + دقيقة. يعني لو رد رسالة واحدة الساعة 10 بالليل تتحسب دقيقة واحدة بس، مش 4 ساعات. أقل من 5 دقايق مش بيتحسب بونص أو أوفر تايم.
         • <b>تأخير:</b> أول رسالة بعد 10 ص بأكتر من ${data.policy.graceMin} دقيقة. • <b>تكاسل:</b> ${data.policy.idleGapMin} دقيقة أو أكتر جوه الشيفت (بين أول وآخر رسالة) فيها طالب مستني رد والسيلز مبعتش ولا رسالة لأي حد. الطالب يتحسب مستني لو سأل أو طلب حاجة أو بعت فويس، أو لو السيلز رد عليه في نفس اليوم.
         • <b>غياب:</b> يوم عمل مفيهوش ولا رسالة من السيلز، يا إما غاب يا إما البرنامج كان مقفول.</p>`;
   }
 
+  const EXTRA_KINDS = new Set(['bonus', 'overtime', 'outside']);
+  const shiftTags = d => { const l = d.tags.filter(t => !EXTRA_KINDS.has(t.kind)); return l.length ? l : [{ cls: 'dim', text: d.isWorkDay ? '—' : 'إجازة (الجمعة)' }]; };
+  const durLabel = m => !m ? '—' : m < 60 ? `${m} د` : `${Math.floor(m / 60)} س${m % 60 ? ` ${m % 60} د` : ''}`;
   function attendanceTable(rep) {
     const rows = rep.days.map(d => `<tr class="${!d.isWorkDay && !d.salesMsgs ? 'row-dim' : ''}">
       <td><b>${esc(d.weekday)}</b><br><small>${fmtDate(d.date)}</small></td>
-      <td class="num">${d.firstLabel}</td><td class="num">${d.lastLabel}</td>
-      <td><div class="tags">${d.tags.map(t => `<span class="pill ${t.cls}">${esc(t.text)}</span>`).join('')}</div></td>
-      <td class="num">${d.salesMsgs || '—'}${d.salesVoices ? `<br><small>${d.salesVoices} فويس</small>` : ''}</td>
+      <td class="num">${d.shiftFirstLabel ?? d.firstLabel}</td><td class="num">${d.shiftLastLabel ?? d.lastLabel}</td>
+      <td><div class="tags">${shiftTags(d).map(t => `<span class="pill ${t.cls}">${esc(t.text)}</span>`).join('')}</div></td>
+      <td class="num">${d.shiftMsgs || '—'}</td>
       <td class="num">${d.shiftChats || '—'}</td>
-      <td class="num ${d.outsideChats ? 'c-ot' : ''}">${d.outsideChats || '—'}</td>
       <td class="num">${reply(d.medianReplyMin)}</td>
       <td class="num">${d.longestWaitMin ? reply(d.longestWaitMin) : '—'}</td>
       <td class="num ${d.unreplied ? 'score warn' : ''}">${d.unreplied || '—'}</td>
     </tr>`).join('');
-    return `<h3>الحضور يوم بيوم</h3>
+    return `<h3>الحضور يوم بيوم (جوه الشيفت بس)</h3>
       <table>
-        <thead><tr><th style="width:12%">اليوم</th><th>أول رسالة</th><th>آخر رسالة</th><th style="width:31%">الحالة</th><th>رسايل</th><th>شاتات في الشيفت</th><th>شاتات برة المواعيد</th><th>سرعة الرد</th><th>أطول انتظار</th><th>من غير رد</th></tr></thead>
+        <thead><tr><th style="width:12%">اليوم</th><th>أول رسالة في الشيفت</th><th>آخر رسالة في الشيفت</th><th style="width:34%">الحالة</th><th>رسايل في الشيفت</th><th>شاتات في الشيفت</th><th>سرعة الرد</th><th>أطول انتظار</th><th>من غير رد</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>`;
+  }
+
+  // كل مرة اشتغل فيها برة المواعيد: الساعة بالظبط، المدة الفعلية، الرسايل والطلاب
+  function outsideTable(rep) {
+    const dur = m => m < 60 ? `${m} د` : `${Math.floor(m / 60)} س${m % 60 ? ` ${m % 60} د` : ''}`;
+    const rows = [];
+    for (const d of rep.days) {
+      const list = d.outsideSessions || [];
+      if (!list.length) continue;
+      const totals = {};
+      for (const x of list) { const k = x.kind === 'offday' ? 'after' : x.kind; totals[k] = (totals[k] || 0) + x.minutes; }
+      list.forEach((x, i) => {
+        const k = x.kind === 'offday' ? 'after' : x.kind;
+        const counted = totals[k] >= 5;
+        rows.push(`<tr class="${i === 0 ? 'day-start' : ''}">
+          ${i === 0 ? `<td rowspan="${list.length}"><b>${esc(d.weekday)}</b><br><small>${fmtDate(d.date)}</small></td>` : ''}
+          <td>${esc(x.kindLabel)}</td>
+          <td class="num">${x.fromLabel === x.toLabel ? esc(x.fromLabel) : `من ${esc(x.fromLabel)} لـ ${esc(x.toLabel)}`}</td>
+          <td class="num"><b>${dur(x.minutes)}</b></td>
+          <td class="num">${x.msgs}</td>
+          <td class="num">${x.students || '—'}</td>
+          <td class="${counted ? (x.kind === 'before' ? 'c-bonus' : 'c-ot') : 'c-muted'}">${counted ? `محسوب ${x.kind === 'before' ? 'بونص' : 'أوفر تايم'}` : 'مش محسوب (أقل من 5 د)'}</td>
+        </tr>`);
+      });
+    }
+    if (!rows.length) return '';
+    return `<h3>كل مرة اشتغل فيها برة المواعيد</h3>
+      <table>
+        <thead><tr><th style="width:12%">اليوم</th><th>إمتى</th><th>الوقت بالظبط</th><th>المدة الفعلية</th><th>رسايل السيلز</th><th>طلاب</th><th>الحساب</th></tr></thead>
+        <tbody>${rows.join('')}</tbody>
+      </table>
+      <p class="note">المدة = من أول رسالة لآخر رسالة في المرة دي + دقيقة، فالرد الواحد = دقيقة واحدة بس. الرسايل اللي بينها 15 دقيقة أو أقل تتحسب مرة واحدة متصلة. أقل من 5 دقايق في اليوم مش بيتحسب بونص أو أوفر تايم.</p>`;
   }
 
   function hoursHeatmap(rep) {
@@ -253,16 +287,25 @@
       <h3>الحساب</h3>
       ${payCards(t)}
       ${alertsSection(rep)}
+      <h2 class="sec">🏢 الشغل جوه الشيفت (من ${rep.schedule.startLabel} لـ ${rep.schedule.endLabel})</h2>
       ${attendanceTable(rep)}
       ${hoursHeatmap(rep)}
       <h3>هل كان شغال فعلًا؟</h3>
       ${activityKpis(t)}
       <div class="kpis">
-        ${kpi(t.avgFirst, 'متوسط أول رسالة')}
-        ${kpi(t.avgLast, 'متوسط آخر رسالة')}
-        ${kpi(t.outsideChats, 'شات اتكلم فيه برة مواعيد العمل', t.outsideChats ? 'ot' : '')}
+        ${kpi(t.avgShiftFirst || '—', 'متوسط أول رسالة في الشيفت')}
+        ${kpi(t.avgShiftLast || '—', 'متوسط آخر رسالة في الشيفت')}
+        ${kpi(durLabel(t.shiftWorkMin), 'شغل فعلي جوه الشيفت')}
         ${kpi(t.unreplied, 'طالب آخر رسالة منه ومحدش رد', t.unreplied ? 'warn' : 'good')}
       </div>
+      <h2 class="sec ot">⏰ البونص والأوفر تايم (الشغل برة مواعيد العمل)</h2>
+      <div class="kpis">
+        ${kpi(t.bonusDays ? durLabel(t.bonusMin) : '—', `بونص: شغل قبل 10${t.bonusDays ? ` في ${daysAr(t.bonusDays)}` : ''}`, t.bonusDays ? 'bonus' : '')}
+        ${kpi(t.overtimeDays ? durLabel(t.overtimeMin) : '—', `أوفر تايم: بعد 6 أو بالليل أو الجمعة${t.overtimeDays ? ` في ${daysAr(t.overtimeDays)}` : ''}`, t.overtimeDays ? 'ot' : '')}
+        ${kpi(durLabel(t.outsideWorkMin), `إجمالي الشغل الفعلي برة المواعيد · ${t.outsideMsgs || 0} رسالة`)}
+        ${kpi(t.outsideChats, 'شات اتكلم فيه برة مواعيد العمل', t.outsideChats ? 'ot' : '')}
+      </div>
+      ${outsideTable(rep) || '<p class="note">مشتغلش برة مواعيد العمل في الفترة دي.</p>'}
       ${dealsSection(rep)}
       ${issuesSection(rep)}
       ${questionsSection(rep)}

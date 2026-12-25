@@ -16,7 +16,8 @@ const { formatCairoTime, formatCairoDateTime, getCairoDateRange, calculateBusine
 
 // تحميل متغيرات البيئة من .env
 require('dotenv').config({ path: path.join(__dirname, '.env') });
-const DATA_RETENTION_DAYS = Math.max(1, Number(process.env.DATA_RETENTION_DAYS || 7));
+// الافتراضي: نحفظ كل سجل الشات من أوله (زي database.js و report-service.js)
+const DATA_RETENTION_DAYS = Math.max(1, Number(process.env.DATA_RETENTION_DAYS || 36500));
 const DATA_RETENTION_MS = DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const audioTimestampCutoff = Math.floor((Date.now() - DATA_RETENTION_MS) / 1000);
 // أقدم رسالة يسحبها التطبيق من سجل واتساب (DATA_RETENTION_DAYS=36500 تعني كل السجل).

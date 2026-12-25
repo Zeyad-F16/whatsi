@@ -36,6 +36,7 @@ async function initialize() {
   if (isInitialized) return;
   await db.initialize();
   gemini.setUsageRecorder(db.recordGeminiUsage);
+  await db.setExcludedPhones(loadSettings().excludedPhones || []).catch(err => console.warn('[Excluded] ', err.message));
   isInitialized = true;
 }
 
@@ -85,6 +86,7 @@ function saveSettings(settings) {
   try {
     const p = getSettingsFilePath();
     fs.writeFileSync(p, JSON.stringify(settings, null, 2), 'utf-8');
+    if (isInitialized) db.setExcludedPhones(settings.excludedPhones || []).catch(err => console.warn('[Excluded] ', err.message));
     return { success: true };
   } catch (e) {
     return { success: false, error: e.message };
@@ -546,6 +548,7 @@ async function generateDailyReportInternal({ accountId, period, allowEmpty = fal
   const excludedPhones = getExcludedPhonesNormalized();
 
   const isExcluded = row => {
+    if (db.isExcludedChat(row.chat_id, row.customer_phone)) return true;
     if (!excludedPhones.size) return false;
     const pDigits = String(row.customer_phone || '').replace(/\D/g, '');
     if (pDigits && excludedPhones.has(pDigits)) return true;
@@ -744,38 +747,33 @@ async function getMonthlySalesScores(month, accountId) {
 
 async function getTodayStats(date, accountId, period, allowedAccountIds = null) {
   await initialize();
-  if (allowedAccountIds && Array.isArray(allowedAccountIds)) {
-    if (allowedAccountIds.length === 0) {
-      return {
-        totals: { accounts: 0, chats: 0, totalMessages: 0, salesMessages: 0, customerMessages: 0, leads: 0, followups: 0 },
-        accounts: []
-      };
-    }
-    if (accountId) {
-      if (!allowedAccountIds.includes(String(accountId))) {
-        return {
-          totals: { accounts: 0, chats: 0, totalMessages: 0, salesMessages: 0, customerMessages: 0, leads: 0, followups: 0 },
-          accounts: []
-        };
-      }
-      return await db.getTodayStats(date, accountId, period);
-    }
-    const full = await db.getTodayStats(date, null, period);
-    const filteredAccounts = (full.accounts || []).filter(acc =>
-      allowedAccountIds.includes(String(acc.id || acc.account_id)) || allowedAccountIds.includes(String(acc.name || acc.account_name))
-    );
-    const totals = {
-      accounts: filteredAccounts.length,
-      chats: filteredAccounts.reduce((sum, a) => sum + (Number(a.chats) || 0), 0),
-      totalMessages: filteredAccounts.reduce((sum, a) => sum + (Number(a.total_messages || a.messages) || 0), 0),
-      salesMessages: filteredAccounts.reduce((sum, a) => sum + (Number(a.sales_messages) || 0), 0),
-      customerMessages: filteredAccounts.reduce((sum, a) => sum + (Number(a.customer_messages) || 0), 0),
-      leads: filteredAccounts.reduce((sum, a) => sum + (Number(a.leads) || 0), 0),
-      followups: filteredAccounts.reduce((sum, a) => sum + (Number(a.followups) || 0), 0)
+  const empty = { accounts: 0, chats: 0, total_messages: 0, sales_messages: 0, customer_messages: 0, leadCount: 0, followupCount: 0, perAccount: {} };
+  const restricted = Array.isArray(allowedAccountIds);
+  if (restricted && (!allowedAccountIds.length || (accountId && !allowedAccountIds.includes(String(accountId))))) return empty;
+  const [stats, contacts] = await Promise.all([
+    db.getTodayStats(date, accountId, period),
+    db.getLeadFollowupContacts(accountId, date, period)
+  ]);
+  const allowed = id => !restricted || allowedAccountIds.includes(String(id));
+  const excluded = getExcludedPhonesNormalized();
+  const keep = c => allowed(c.accountId) && !excluded.has(String(c.customerPhone || '').replace(/\D/g, '')) && !db.isExcludedChat(null, c.customerPhone);
+  // ليد جديد = طالب أول تواصل معاه على الإطلاق كان في الفترة دي (هو اللي بعت أو السيلز اللي بدأ)
+  // فولو أب = طالب كان ليه شات قبل كده واتكلم تاني في الفترة دي (من أي ناحية)
+  const leads = (contacts.leads || []).filter(keep);
+  const followups = (contacts.followups || []).filter(keep);
+  let result = stats;
+  if (restricted && !accountId) {
+    const rows = Object.values(stats.perAccount || {}).filter(r => allowed(r.accountId));
+    result = {
+      accounts: rows.length,
+      chats: rows.reduce((sum, r) => sum + (r.chats || 0), 0),
+      total_messages: rows.reduce((sum, r) => sum + (r.totalMessages || 0), 0),
+      sales_messages: rows.reduce((sum, r) => sum + (r.salesMessages || 0), 0),
+      customer_messages: rows.reduce((sum, r) => sum + (r.customerMessages || 0), 0),
+      perAccount: Object.fromEntries(rows.map(r => [r.accountId, r]))
     };
-    return { totals, accounts: filteredAccounts };
   }
-  return await db.getTodayStats(date, accountId, period);
+  return { ...result, leadCount: leads.length, followupCount: followups.length };
 }
 
 async function getTodayMessagesPreview(accountId, period, allowedAccountIds = null) {
@@ -882,6 +880,7 @@ async function getChatsList({ accountId = null, search = '', limit = 100, offset
   `);
 
   return rows.filter(r => {
+    if (db.isExcludedChat(r.chat_id, r.customer_phone)) return false;
     if (!excludedPhones.size) return true;
     const pDigits = String(r.customer_phone || '').replace(/\D/g, '');
     if (pDigits && excludedPhones.has(pDigits)) return false;
@@ -908,7 +907,7 @@ async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTim
   await initialize();
   const empty = [];
   empty.hasMore = false;
-  if (!chatId) {
+  if (!chatId || db.isExcludedChat(chatId)) {
     return empty;
   }
   if (allowedAccountIds && Array.isArray(allowedAccountIds)) {
@@ -1041,7 +1040,7 @@ async function findChatsByPhone({ query = '', allowedAccountIds = null } = {}) {
   const nameById = new Map((accounts || []).map(a => [a.id, a.name]));
   return {
     success: true, mode,
-    chats: rows.map(r => ({
+    chats: rows.filter(r => !db.isExcludedChat(r.chat_id, r.customer_phone)).map(r => ({
       chatId: r.chat_id, accountId: r.account_id, accountName: nameById.get(r.account_id) || r.account_name || '',
       customer: db.realCustomerName(r.customer_name, r.chat_id) || '', customerPhone: db.formatPhoneNumber(r.customer_phone || '') || '',
       msgs: Number(r.msgs) || 0, voices: Number(r.voices) || 0,
@@ -1250,6 +1249,7 @@ async function getUnreadCounts(allowedAccountIds = null) {
         const isAllowed = allowedAccountIds.includes(String(r.account_id)) || allowedAccountIds.includes(String(r.account_name));
         if (!isAllowed) return false;
       }
+      if (db.isExcludedChat(r.chat_id, r.customer_phone)) return false;
       if (!excludedPhones.size) return true;
       const pDigits = String(r.customer_phone || '').replace(/\D/g, '');
       if (pDigits && excludedPhones.has(pDigits)) return false;
@@ -1615,17 +1615,28 @@ function mergeIntervals(list) {
 }
 // وقت الشغل الفعلي: رسايل السيلز اللي بينها أقل من 15 دقيقة تتحسب شغل متصل،
 // وكل فترة شغل بتاخد 3 دقايق زيادة (وقت كتابة آخر رسالة فيها). الفترات الفاضية مش بتتحسب.
-const SESSION_GAP_MIN = 15, SESSION_TAIL_MIN = 3;
-function workSessions(timestamps, from, to) {
-  const list = timestamps.filter(t => t >= from && t < to).sort((a, b) => a - b);
+const SESSION_GAP_MIN = 15;
+// وقت الشغل الفعلي: الرسايل اللي بينها 15 دقيقة أو أقل = فترة شغل واحدة.
+// مدة الفترة = من أول رسالة لآخر رسالة + دقيقة (يعني رد واحد = دقيقة واحدة بس، مش من 6 لحد وقت الرد).
+function workSessions(events, from, to) {
+  const list = events.map(e => (typeof e === 'number' ? { t: e, chat: null } : e))
+    .filter(e => e.t >= from && e.t < to).sort((a, b) => a.t - b.t);
   const sessions = [];
-  for (const t of list) {
+  for (const e of list) {
     const last = sessions[sessions.length - 1];
-    if (last && t - last.to <= SESSION_GAP_MIN * 60000) last.to = t;
-    else sessions.push({ from: t, to: t });
+    if (last && e.t - last.to <= SESSION_GAP_MIN * 60000) { last.to = e.t; last.msgs++; }
+    else sessions.push({ from: e.t, to: e.t, msgs: 1, chats: new Set() });
+    if (e.chat) sessions[sessions.length - 1].chats.add(e.chat);
   }
-  const minutes = sessions.reduce((sum, x) => sum + Math.min((x.to - x.from) / 60000 + SESSION_TAIL_MIN, (to - x.from) / 60000), 0);
-  return { minutes: Math.round(minutes), sessions, msgs: list.length };
+  for (const x of sessions) {
+    x.minutes = Math.max(1, Math.round((x.to - x.from) / 60000) + 1);
+    x.students = x.chats.size;
+    x.fromLabel = minutesToLabel(cairoParts(x.from).minutes);
+    x.toLabel = minutesToLabel(cairoParts(x.to).minutes);
+    delete x.chats;
+  }
+  const chats = new Set(list.map(e => e.chat).filter(Boolean)).size;
+  return { minutes: sessions.reduce((sum, x) => sum + x.minutes, 0), sessions, msgs: list.length, chats };
 }
 function overlapMs(intervals, from, to) {
   let sum = 0;
@@ -1646,7 +1657,8 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   const keep = row => (!accountIds || accountIds.includes(row.account_id))
     && !db.isNonCustomerChatId(row.chat_id)
     && !excluded.has(String(row.chat_id || '').split('@')[0].replace(/\D/g, ''))
-    && !excluded.has(String(row.customer_phone || '').replace(/\D/g, ''));
+    && !excluded.has(String(row.customer_phone || '').replace(/\D/g, ''))
+    && !db.isExcludedChat(row.chat_id, row.customer_phone);
 
   const [messages, audioRows, qcChats, questions] = await Promise.all([
     db.getTodayMessages(accountId || null, null, period),
@@ -1680,7 +1692,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   else for (const a of accountsList || []) if (a && a.id) repFor(a.id, a.name);
 
   const dayFor = (rep, date) => {
-    if (!rep.days.has(date)) rep.days.set(date, { date, first: null, last: null, nightFirst: null, nightLast: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), salesTs: [], shiftChats: new Set(), outsideChats: new Set(), waits: [], unreplied: 0 });
+    if (!rep.days.has(date)) rep.days.set(date, { date, first: null, last: null, nightFirst: null, nightLast: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), salesTs: [], salesEv: [], shiftChats: new Set(), outsideChats: new Set(), waits: [], unreplied: 0 });
     return rep.days.get(date);
   };
 
@@ -1693,6 +1705,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
       day.salesMsgs++;
       if (e.voice) day.salesVoices++;
       day.salesTs.push(e.ts);
+      (day.salesEv || (day.salesEv = [])).push({ t: e.ts, chat: e.chatId });
       const inShift = COMPANY_SCHEDULE.workDays.includes(parts.weekday) && parts.minutes >= SHIFT_START_MIN && parts.minutes < SHIFT_END_MIN;
       (inShift ? day.shiftChats : day.outsideChats).add(e.chatId);
       if (parts.minutes < NIGHT_END_MIN) {
@@ -1776,7 +1789,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     const waitUnion = mergeIntervals(rep.waitIntervals);
     const trackedFrom = firstActivity.has(rep.accountId) ? cairoParts(firstActivity.get(rep.accountId)).date : null;
     const dayRows = days.filter(date => trackedFrom && date >= trackedFrom).map(date => {
-      const d = rep.days.get(date) || { first: null, last: null, nightFirst: null, nightLast: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), salesTs: [], shiftChats: new Set(), outsideChats: new Set(), waits: [], unreplied: 0 };
+      const d = rep.days.get(date) || { first: null, last: null, nightFirst: null, nightLast: null, salesMsgs: 0, customerMsgs: 0, salesVoices: 0, chats: new Set(), salesTs: [], salesEv: [], shiftChats: new Set(), outsideChats: new Set(), waits: [], unreplied: 0 };
       const dayStartMs = Date.parse(getCairoDateRange(date)[0]);
       const weekday = cairoParts(dayStartMs + 12 * 3600000).weekday;
       const isWorkDay = COMPANY_SCHEDULE.workDays.includes(weekday);
@@ -1835,14 +1848,35 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
       }
 
       const dayEndMs = dayStartMs + 1440 * 60000;
-      const morningWork = isWorkDay ? workSessions(salesTs, nightStartMs, shiftStartMs) : { minutes: 0, sessions: [], msgs: 0 };
-      const eveningWork = isWorkDay ? workSessions(salesTs, shiftEndMs, dayEndMs) : workSessions(salesTs, nightStartMs, dayEndMs);
-      const nightWork = workSessions(salesTs, dayStartMs, nightStartMs);
+      const ev = d.salesEv || [];
+      const noWork = { minutes: 0, sessions: [], msgs: 0, chats: 0 };
+      const morningWork = isWorkDay ? workSessions(ev, nightStartMs, shiftStartMs) : noWork;
+      const eveningWork = isWorkDay ? workSessions(ev, shiftEndMs, dayEndMs) : workSessions(ev, nightStartMs, dayEndMs);
+      const nightWork = workSessions(ev, dayStartMs, nightStartMs);
+      const shiftWork = isWorkDay ? workSessions(ev, shiftStartMs, shiftEndMs) : noWork;
+      // أول وآخر رسالة جوه الشيفت بس (من 10 لـ 6)، من غير شغل البونص والأوفر تايم
+      const shiftTs = isWorkDay ? salesTs.filter(t => t >= shiftStartMs && t < shiftEndMs) : [];
+      const shiftFirst = shiftTs.length ? cairoParts(shiftTs[0]).minutes : null;
+      const shiftLast = shiftTs.length ? cairoParts(shiftTs[shiftTs.length - 1]).minutes : null;
       const earlyStartMin = morningWork.minutes;
       const nightMin = nightWork.minutes;
       const eveningMin = eveningWork.minutes;
-      const overtimeMin = eveningMin + nightMin;
-      const span = w => w.sessions.length ? `من ${minutesToLabel(cairoParts(w.sessions[0].from).minutes)} لـ ${minutesToLabel(cairoParts(w.sessions[w.sessions.length - 1].to).minutes)}` : '';
+      // الأوفر تايم المحسوب: كل جزء لوحده لازم يكون 5 دقايق شغل فعلي على الأقل
+      const overtimeMin = (eveningMin >= EXTRA_MIN ? eveningMin : 0) + (nightMin >= EXTRA_MIN ? nightMin : 0);
+      // تفاصيل كل فترة: الساعة بالظبط، المدة الفعلية، عدد الرسايل والطلاب
+      const msgsAr = n => n === 1 ? 'رسالة واحدة' : n === 2 ? 'رسالتين' : n <= 10 ? `${n} رسايل` : `${n} رسالة`;
+      const studentsAr = n => n === 1 ? 'طالب واحد' : n === 2 ? 'طالبين' : n <= 10 ? `${n} طلاب` : `${n} طالب`;
+      const timesAr = n => n === 1 ? 'مرة واحدة' : n === 2 ? 'مرتين' : `${n} مرات`;
+      const sessionText = x => `${x.fromLabel === x.toLabel ? `الساعة ${x.fromLabel}` : `من ${x.fromLabel} لـ ${x.toLabel}`}: ${durationLabel(x.minutes)}، ${msgsAr(x.msgs)}${x.students ? `، ${studentsAr(x.students)}` : ''}`;
+      const span = w => {
+        const shown = w.sessions.slice(0, 4).map(sessionText).join(' · ');
+        return `${timesAr(w.sessions.length)} — ${shown}${w.sessions.length > 4 ? ` · و${w.sessions.length - 4} مرات كمان (التفاصيل في جدول الشغل برة المواعيد)` : ''}`;
+      };
+      const outsideSessions = [
+        ...nightWork.sessions.map(x => ({ ...x, kind: 'night', kindLabel: 'بالليل بعد 12' })),
+        ...morningWork.sessions.map(x => ({ ...x, kind: 'before', kindLabel: 'قبل 10' })),
+        ...eveningWork.sessions.map(x => ({ ...x, kind: isWorkDay ? 'after' : 'offday', kindLabel: isWorkDay ? 'بعد 6' : 'يوم الإجازة' }))
+      ].map(x => ({ kind: x.kind, kindLabel: x.kindLabel, fromLabel: x.fromLabel, toLabel: x.toLabel, minutes: x.minutes, msgs: x.msgs, students: x.students }));
       const lateMin = isWorkDay && d.first !== null && d.first > SHIFT_START_MIN ? Math.min(d.first, SHIFT_END_MIN) - SHIFT_START_MIN : 0;
       const earlyLeaveMin = isWorkDay && d.last !== null && shiftOver && d.last < SHIFT_END_MIN ? SHIFT_END_MIN - d.last : 0;
       const isLate = lateMin > ATTENDANCE_GRACE_MIN;
@@ -1853,22 +1887,28 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
       // الوسوم: بونص / أوفر تايم / خصم
       const tags = [];
       if (!isWorkDay) {
-        if (daySales) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل يوم الإجازة ${durationLabel(eveningMin)} فعلي (${span(eveningWork)}) · أوفر تايم` });
+        if (daySales) tags.push(eveningMin >= EXTRA_MIN
+          ? { kind: 'overtime', cls: 'ot', text: `اشتغل يوم الإجازة ${durationLabel(eveningMin)} فعلي (${span(eveningWork)}) · أوفر تايم` }
+          : { kind: 'outside', cls: 'dim', text: `رد يوم الإجازة ${durationLabel(eveningMin)} بس (${span(eveningWork)}) · مش محسوب (أقل من ${EXTRA_MIN} دقايق)` });
         else if (!nightMin) tags.push({ kind: 'off', cls: 'dim', text: 'إجازة (الجمعة)' });
       } else if (absent) {
         tags.push({ kind: 'absent', cls: 'bad', text: d.customerMsgs ? 'مردّش على أي طالب طول اليوم · خصم' : 'مفيش أي نشاط (غياب أو البرنامج كان مقفول) · خصم' });
       } else if (!daySales) {
         tags.push({ kind: 'pending', cls: 'dim', text: shiftStarted ? 'لسه مبعتش ولا رسالة' : 'الشيفت لسه مبدأش' });
       } else {
-        if (earlyStartMin >= EXTRA_MIN) tags.push({ kind: 'bonus', cls: 'bonus', text: `اشتغل قبل 10: ${durationLabel(earlyStartMin)} فعلي (${span(morningWork)}، ${morningWork.msgs} رسالة) · بونص` });
+        if (earlyStartMin >= EXTRA_MIN) tags.push({ kind: 'bonus', cls: 'bonus', text: `اشتغل قبل 10: ${durationLabel(earlyStartMin)} فعلي (${span(morningWork)}) · بونص` });
+        else if (morningWork.msgs) tags.push({ kind: 'outside', cls: 'dim', text: `رد قبل 10: ${durationLabel(earlyStartMin)} بس (${span(morningWork)}) · مش محسوب بونص (أقل من ${EXTRA_MIN} دقايق)` });
         if (isLate) tags.push({ kind: 'late', cls: 'bad', text: `اتأخر ${durationLabel(lateMin)} (أول رسالة ${minutesToLabel(d.first)}) · خصم` });
         if (slackMin >= IDLE_GAP_MIN) tags.push({ kind: 'slack', cls: 'bad', text: `تكاسل ${durationLabel(slackMin)}: سكت ${gaps.length === 1 ? 'مرة' : gaps.length === 2 ? 'مرتين' : `${gaps.length} مرات`} وطلاب مستنيين (${[...gaps].sort((a, b) => a.from - b.from).slice(0, 3).map(g => `${minutesToLabel(cairoParts(g.from).minutes)}–${minutesToLabel(cairoParts(g.to).minutes)}`).join('، ')}${gaps.length > 3 ? '…' : ''}) · خصم` });
         if (isEarlyLeave) tags.push({ kind: 'early_leave', cls: 'warn', text: `آخر رسالة ${minutesToLabel(d.last)} قبل 6 بـ ${durationLabel(earlyLeaveMin)}` });
-        if (eveningMin >= EXTRA_MIN) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل بعد 6: ${durationLabel(eveningMin)} فعلي (${span(eveningWork)}، ${eveningWork.msgs} رسالة) · أوفر تايم` });
+        if (eveningMin >= EXTRA_MIN) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل بعد 6: ${durationLabel(eveningMin)} فعلي (${span(eveningWork)}) · أوفر تايم` });
+        else if (eveningWork.msgs) tags.push({ kind: 'outside', cls: 'dim', text: `رد بعد 6: ${durationLabel(eveningMin)} بس (${span(eveningWork)}) · مش محسوب أوفر تايم (أقل من ${EXTRA_MIN} دقايق)` });
         if (!tags.some(t => ['late', 'slack', 'early_leave'].includes(t.kind))) tags.unshift({ kind: 'ok', cls: 'good', text: isToday && !shiftOver ? 'بدأ في ميعاده (الشيفت لسه شغال)' : 'ملتزم بالمواعيد' });
       }
 
-      if (nightWork.msgs) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل بالليل بعد 12: ${durationLabel(nightMin)} فعلي (${span(nightWork)}، ${nightWork.msgs} رسالة) · أوفر تايم` });
+      if (nightWork.msgs) tags.push(nightMin >= EXTRA_MIN
+        ? { kind: 'overtime', cls: 'ot', text: `اشتغل بالليل بعد 12: ${durationLabel(nightMin)} فعلي (${span(nightWork)}) · أوفر تايم` }
+        : { kind: 'outside', cls: 'dim', text: `رد بالليل بعد 12: ${durationLabel(nightMin)} بس (${span(nightWork)}) · مش محسوب أوفر تايم (أقل من ${EXTRA_MIN} دقايق)` });
 
       const dayChats = (rep.chatsByDay.get(date) || []).map(chatSummary);
       const scored = dayChats.filter(c => c.scorable);
@@ -1877,7 +1917,9 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
       return {
         date, weekday: WEEKDAY_NAMES[weekday], isWorkDay, isToday, absent,
         first: d.first, last: d.last, firstLabel: minutesToLabel(d.first), lastLabel: minutesToLabel(d.last),
-        earlyStartMin, overtimeMin, lateMin: isLate ? lateMin : 0, earlyLeaveMin: isEarlyLeave ? earlyLeaveMin : 0, slackMin,
+        shiftFirst, shiftLast, shiftFirstLabel: minutesToLabel(shiftFirst), shiftLastLabel: minutesToLabel(shiftLast), shiftMsgs: shiftTs.length,
+        earlyStartMin, overtimeMin, outsideSessions, outsideWorkMin: earlyStartMin + eveningMin + nightMin, outsideMsgs: morningWork.msgs + eveningWork.msgs + nightWork.msgs,
+        shiftWorkMin: shiftWork.minutes, shiftSessions: shiftWork.sessions.length, lateMin: isLate ? lateMin : 0, earlyLeaveMin: isEarlyLeave ? earlyLeaveMin : 0, slackMin,
         tags, status: tags[0]?.text || '', statusCls: tags.find(t => t.cls === 'bad')?.cls || tags[0]?.cls || 'dim',
         hours, activeRanges: activeRanges.map(r => ({ from: hourLabel(r.from), to: hourLabel(r.to), hours: r.to - r.from })), activeHours: pastHours.filter(h => h.cls === 'active').length, neglectHours: pastHours.filter(h => h.cls === 'neglect').length, shiftHours: pastHours.length,
         gaps: gaps.sort((a, b) => b.minutes - a.minutes).slice(0, 5).map(g => ({ from: minutesToLabel(cairoParts(g.from).minutes), to: minutesToLabel(cairoParts(g.to).minutes), minutes: g.minutes })),
@@ -1903,6 +1945,9 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     const allWaits = [...rep.days.values()].flatMap(d => d.waits);
     const firstTimes = worked.map(d => d.first).filter(v => v !== null);
     const lastTimes = worked.filter(d => !d.isToday).map(d => d.last).filter(v => v !== null);
+    const shiftFirsts = worked.map(d => d.shiftFirst).filter(v => v !== null);
+    const shiftLasts = worked.filter(d => !d.isToday).map(d => d.shiftLast).filter(v => v !== null);
+    const avgLabel = list => list.length ? minutesToLabel(Math.round(list.reduce((a, b) => a + b, 0) / list.length)) : '—';
     const sumOf = (rows, key) => rows.reduce((s, d) => s + (d[key] || 0), 0);
     const countOf = (kind) => dayRows.filter(d => d.tags.some(t => t.kind === kind)).length;
     const shiftHours = sumOf(workRows, 'shiftHours');
@@ -1915,6 +1960,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
         absentDays: workRows.filter(d => d.absent).length,
         bonusDays: countOf('bonus'), bonusMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'bonus')), 'earlyStartMin'),
         overtimeDays: countOf('overtime'), overtimeMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'overtime')), 'overtimeMin'),
+        outsideWorkMin: sumOf(dayRows, 'outsideWorkMin'), outsideMsgs: sumOf(dayRows, 'outsideMsgs'), shiftWorkMin: sumOf(dayRows, 'shiftWorkMin'),
         lateDays: countOf('late'), lateMin: sumOf(dayRows, 'lateMin'),
         slackDays: countOf('slack'), slackMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'slack')), 'slackMin'),
         earlyLeaveDays: countOf('early_leave'), earlyLeaveMin: sumOf(dayRows, 'earlyLeaveMin'),
@@ -1923,6 +1969,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
         activePct: shiftHours ? Math.round(sumOf(workRows, 'activeHours') * 100 / shiftHours) : null,
         shiftChats: sumOf(dayRows, 'shiftChats'), outsideChats: sumOf(dayRows, 'outsideChats'),
         avgFirst: firstTimes.length ? minutesToLabel(Math.round(firstTimes.reduce((a, b) => a + b, 0) / firstTimes.length)) : '—',
+        avgShiftFirst: avgLabel(shiftFirsts), avgShiftLast: avgLabel(shiftLasts),
         avgLast: lastTimes.length ? minutesToLabel(Math.round(lastTimes.reduce((a, b) => a + b, 0) / lastTimes.length)) : '—',
         salesMsgs: sumOf(dayRows, 'salesMsgs'), salesVoices: sumOf(dayRows, 'salesVoices'), customerMsgs: sumOf(dayRows, 'customerMsgs'),
         chats: new Set([...rep.days.values()].flatMap(d => [...d.chats])).size,

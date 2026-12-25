@@ -294,7 +294,73 @@ function chatKeySql(alias) {
 }
 
 function isDirectChatSql(alias) {
-  return `(${alias}.chat_id IS NULL OR (${alias}.chat_id NOT LIKE '%@g.us' AND ${alias}.chat_id NOT LIKE '%@broadcast' AND ${alias}.chat_id NOT LIKE '%@newsletter'))`;
+  return `(${alias}.chat_id IS NULL OR (${alias}.chat_id NOT LIKE '%@g.us' AND ${alias}.chat_id NOT LIKE '%@broadcast' AND ${alias}.chat_id NOT LIKE '%@newsletter')) AND ${excludedChatSql(alias)}`;
+}
+
+// ─── أرقام الفريق المستبعدة (مدير/زميل): شاتاتهم متتقيّمش ومتظهرش في أي تقرير ───────
+// الأرقام بتتحول لـ chat_id (حتى شاتات @lid اللي اتعرف رقمها)، وبتتفلتر من كل الاستعلامات.
+let excludedPhoneKeys = new Set();
+let excludedChatIds = new Set();
+const phoneKey = value => {
+  const digits = normalizePhoneDigits(value);
+  return digits.length >= 8 ? digits.slice(-10) : '';
+};
+function excludedChatSql(alias) {
+  if (!excludedChatIds.size) return '1=1';
+  const list = [...excludedChatIds].map(id => `'${String(id).replace(/'/g, "''")}'`).join(',');
+  return `(${alias}.chat_id IS NULL OR ${alias}.chat_id NOT IN (${list}))`;
+}
+function isExcludedChat(chatId, customerPhone = null) {
+  if (!excludedChatIds.size && !excludedPhoneKeys.size) return false;
+  if (chatId && excludedChatIds.has(chatId)) return true;
+  const phone = phoneKey(customerPhone);
+  if (phone && excludedPhoneKeys.has(phone)) return true;
+  if (chatId && /@(c\.us|s\.whatsapp\.net)$/i.test(chatId)) {
+    const fromId = phoneKey(String(chatId).split('@')[0]);
+    if (fromId && excludedPhoneKeys.has(fromId)) return true;
+  }
+  return false;
+}
+function withoutExcluded(rows) {
+  if (!Array.isArray(rows) || (!excludedChatIds.size && !excludedPhoneKeys.size)) return rows;
+  return rows.filter(row => !isExcludedChat(row?.chat_id ?? row?.chatId, row?.customer_phone ?? row?.customerPhone));
+}
+let excludedRefreshTimer = null;
+let excludedEntries = [];
+async function setExcludedPhones(entries = []) {
+  excludedEntries = Array.isArray(entries) ? entries : [];
+  const keys = new Set();
+  const ids = new Set();
+  for (const entry of excludedEntries) {
+    const value = String(entry || '').trim();
+    if (!value) continue;
+    if (value.includes('@')) ids.add(value); // ممكن يتكتب الـ ID نفسه (مثلاً ...@lid)
+    const key = phoneKey(value.split('@')[0]);
+    if (key && !value.includes('@lid')) keys.add(key);
+  }
+  excludedPhoneKeys = keys;
+  if (keys.size) {
+    const arr = [...keys];
+    const rows = await getPrisma().$queryRaw(Prisma.sql`
+      SELECT DISTINCT chat_id FROM (
+        SELECT DISTINCT chat_id, customer_phone FROM messages
+        UNION SELECT DISTINCT chat_id, customer_phone FROM audio_messages
+        UNION SELECT chat_id, customer_phone FROM customer_profiles
+      ) x
+      WHERE chat_id IS NOT NULL AND (
+        RIGHT(regexp_replace(COALESCE(customer_phone, ''), '[^0-9]', '', 'g'), 10) = ANY(${arr}::text[])
+        OR (chat_id NOT LIKE '%@lid' AND RIGHT(regexp_replace(split_part(chat_id, '@', 1), '[^0-9]', '', 'g'), 10) = ANY(${arr}::text[]))
+      )
+    `);
+    for (const row of rows) ids.add(row.chat_id);
+  }
+  excludedChatIds = ids;
+  // الشاتات الجديدة اللي رقمها بيتعرف بعدين: نعيد الربط كل 5 دقايق
+  if (!excludedRefreshTimer) {
+    excludedRefreshTimer = setInterval(() => { setExcludedPhones(excludedEntries).catch(() => {}); }, 5 * 60 * 1000);
+    excludedRefreshTimer.unref?.();
+  }
+  return { phones: keys.size, chats: ids.size };
 }
 
 function retentionSql(alias = null) {
@@ -773,6 +839,7 @@ async function getLeadFollowupContacts(accountId = null, date = null, period = '
     if (phoneHash) contact.identityHashes.add(phoneHash);
     if (chatHash) contact.identityHashes.add(chatHash);
     if (!contact.customerPhone && row.customer_phone) contact.customerPhone = row.customer_phone;
+    (contact.days || (contact.days = new Set())).add(getLocalDateString(new Date(row.timestamp)));
   }
   const hashes = [...new Set([...contacts.values()].flatMap(contact => [...contact.identityHashes]))];
   if (!hashes.length) return { leads: [], followups: [], leadCount: 0, followupCount: 0 };
@@ -787,12 +854,19 @@ async function getLeadFollowupContacts(accountId = null, date = null, period = '
   const followups = [];
   for (const contact of contacts.values()) {
     const matchingHistory = [...contact.identityHashes].map(hash => historyByHash.get(hash)).filter(Boolean);
-    const isLead = matchingHistory.length > 0 && matchingHistory.every(record =>
-      !record.baseline_contact && new Date(record.first_contact_at).getTime() >= startTime);
     const historicalBaseline = matchingHistory.some(record => Boolean(record.baseline_contact));
-    const target = isLead ? leads : followups;
-    target.push({ accountId: contact.accountId, customerName: contact.customerName, customerPhone: contact.customerPhone || '', accountName: contact.accountName,
-      status: isLead ? 'lead' : 'followup', historicalBaseline });
+    const firstEver = matchingHistory.length
+      ? Math.min(...matchingHistory.map(record => new Date(record.first_contact_at).getTime()))
+      : null;
+    // ليد جديد: أول تواصل على الإطلاق مع الطالب حصل جوه الفترة
+    const isLead = firstEver !== null && !historicalBaseline && firstEver >= startTime;
+    // فولو أب: الطالب اتكلم في الفترة في يوم بعد يوم أول تواصل معاه
+    // (يعني نفس الطالب ممكن يبقى ليد جديد أول الشهر وفولو أب بعدها في نفس الشهر)
+    const firstDay = firstEver === null ? null : getLocalDateString(new Date(firstEver));
+    const isFollowup = historicalBaseline || firstDay === null || [...(contact.days || [])].some(day => day > firstDay);
+    const item = { accountId: contact.accountId, customerName: contact.customerName, customerPhone: contact.customerPhone || '', accountName: contact.accountName, historicalBaseline };
+    if (isLead) leads.push({ ...item, status: 'lead' });
+    if (isFollowup) followups.push({ ...item, status: 'followup' });
   }
   return { leads, followups, leadCount: leads.length, followupCount: followups.length };
 }
@@ -873,7 +947,7 @@ function formatPhoneNumber(raw) {
 }
 
 async function formatMessagesForGemini(accountId = null, date = null, period = 'today', rowsOverride = null, identityRowsOverride = null) {
-  const rows = rowsOverride || await getTodayMessages(accountId, date, period);
+  const rows = rowsOverride || withoutExcluded(await getTodayMessages(accountId, date, period));
   const identityRows = identityRowsOverride || rows;
   if (!rows.length) return { text: null, stats: { accounts: 0, chats: 0, messages: 0, firstTimestamp: null } };
   const grouped = Object.create(null);
@@ -1215,7 +1289,7 @@ async function getChatsNeedingQc({ since, limit = 200 } = {}) {
         UNION ALL
         SELECT chat_id, account_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND chat_id IS NOT NULL
       ) activity
-      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter'
+      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter' AND ${Prisma.raw(excludedChatSql('activity'))}
       GROUP BY chat_id, account_id
     )
     SELECT r.chat_id, r.account_id, r.last_at
@@ -1243,7 +1317,7 @@ async function getQcSummary({ since, accountIds = null } = {}) {
     SELECT cp.chat_id, cp.account_id, cp.last_account_name, cp.customer_name, cp.customer_phone,
            cp.qc_score, cp.qc_payload, cp.qc_evaluated_at
     FROM customer_profiles cp
-    WHERE cp.qc_evaluated_at >= ${sinceDate} AND cp.qc_payload IS NOT NULL ${accountFilter}
+    WHERE cp.qc_evaluated_at >= ${sinceDate} AND cp.qc_payload IS NOT NULL ${accountFilter} AND ${Prisma.raw(excludedChatSql('cp'))}
     ORDER BY cp.qc_evaluated_at DESC
     LIMIT 2000
   `);
@@ -1351,7 +1425,7 @@ async function countChatsPendingQc({ since, until = null, accountIds = null } = 
         UNION ALL
         SELECT chat_id, account_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
       ) x
-      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter' ${accountFilter}
+      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter' ${accountFilter} AND ${Prisma.raw(excludedChatSql('x'))}
       GROUP BY chat_id
     )
     SELECT COUNT(*)::int AS pending FROM active a
@@ -1379,6 +1453,7 @@ async function exportMessagesCsvRows({ since = null, until = null, accountIds = 
     ) x
     WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate}
       AND chat_id IS NOT NULL AND chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter'
+      AND ${Prisma.raw(excludedChatSql('x'))}
       ${accountFilter} ${cursor}
     ORDER BY timestamp, k
     LIMIT ${Math.max(1, Math.min(20000, Number(limit) || 5000))}
@@ -1400,18 +1475,20 @@ async function getActiveChatsForDate(dateStr) {
   `);
 }
 
+const filtered = fn => async (...args) => withoutExcluded(await fn(...args));
 module.exports = {
+  setExcludedPhones, isExcludedChat, withoutExcluded,
   initialize, close, setAudioTimestampCutoff, saveMessage, captureAudio,
   pendingAudioJobs, publishedAudioJobs, discardAudioJobsBefore, markAudioJobPublished,
   completeAudioJob, markAudioJobForRetry, getAudioJobState, updateAudioFilePath, updateAudioTranscript,
-  getAudioMessages, getCustomerNumbers, getTodayMessages,
+  getAudioMessages: filtered(getAudioMessages), getCustomerNumbers: filtered(getCustomerNumbers), getTodayMessages: filtered(getTodayMessages),
   formatMessagesForGemini, buildReportInputManifest, getTodayStats, clearTodayMessages, purgeExpiredData,
   getLocalDateString, getPool, formatPhoneNumber, getCairoMonthStart, getReportRange, realCustomerName, isNonCustomerChatId, updateCustomerPhoneForChat,
   getDailyReportRevision, getCachedDailyReport, storeDailyReportCache,
   recordGeminiUsage, REPORT_PROMPT_VERSION, getLeadFollowupContacts, saveSalesDailyScores, getMonthlySalesScores,
   DATA_RETENTION_DAYS, DATA_RETENTION_MS,
-  recordSalesChatSeen, getCustomerProfile, saveCustomerProfile, getActiveChatsForDate,
-  saveChatQc, getChatsNeedingQc, getQcSummary, getUnansweredQuestions, getQcChats, exportMessagesCsvRows, countChatsPendingQc, LAST7_MS, getCairoDayStart, getAccountsFirstActivity,
+  recordSalesChatSeen, getCustomerProfile, saveCustomerProfile, getActiveChatsForDate: filtered(getActiveChatsForDate),
+  saveChatQc, getChatsNeedingQc: filtered(getChatsNeedingQc), getQcSummary, getUnansweredQuestions: filtered(getUnansweredQuestions), getQcChats: filtered(getQcChats), exportMessagesCsvRows, countChatsPendingQc, LAST7_MS, getCairoDayStart, getAccountsFirstActivity,
   markAudioJobFailed,
   // Prisma instance مباشر للاستخدام الداخلي إن احتجت
   getPrisma

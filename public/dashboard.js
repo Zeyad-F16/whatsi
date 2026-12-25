@@ -563,6 +563,11 @@ window.refreshLiveData = async function() {
       if (elCust) elCust.textContent = s.customer_messages || 0;
       if (elLeads) elLeads.textContent = s.leadCount || 0;
       if (elFollow) elFollow.textContent = s.followupCount || 0;
+      const periodWord = { today: 'اليوم', yesterday: 'أمس', last48h: 'أمس واليوم', last7days: 'آخر 7 أيام', thisMonth: 'الشهر ده' }[currentPeriod] || 'اليوم';
+      const leadLabel = elLeads && elLeads.parentElement.querySelector('.web-kpi-label');
+      const followLabel = elFollow && elFollow.parentElement.querySelector('.web-kpi-label');
+      if (leadLabel) { leadLabel.textContent = `🎯 ليدات جديدة ${periodWord}`; leadLabel.title = 'طلاب أول تواصل معاهم على الإطلاق كان في الفترة دي (سواء الطالب بعت أو السيلز بدأ)'; }
+      if (followLabel) { followLabel.textContent = `🔄 متابعات (فولو أب) ${periodWord}`; followLabel.title = 'طلاب كان ليهم شات قبل كده واتكلموا تاني في الفترة دي (من أي ناحية)'; }
     }
   } catch (err) {
     console.error('Failed to refresh stats:', err);
@@ -1840,8 +1845,9 @@ window.saveInternalSettings = async function() {
     });
     const data = await res.json();
     if (data.success) {
-      showToast('تم حفظ أرقام الفريق المستبعدة بنجاح', 'success');
+      showToast(`اتحفظ: ${raw.length} رقم مستبعد. شاتاتهم مش هتظهر في أي تقرير.`, 'success');
       closeSettingsModal();
+      if (typeof refreshLiveData === 'function') refreshLiveData();
     } else {
       showToast('فشل حفظ الإعدادات: ' + (data.error || ''), 'error');
     }
@@ -1952,6 +1958,13 @@ async function loadAttendance(host, period, accountId) {
   }
 }
 
+const EXTRA_TAG_KINDS = new Set(['bonus', 'overtime', 'outside']);
+// وسوم الشيفت بس (من غير بونص/أوفر تايم)
+function shiftTags(d) {
+  const list = (d.tags || []).filter(x => !EXTRA_TAG_KINDS.has(x.kind));
+  if (list.length) return list;
+  return [{ cls: 'dim', text: d.isWorkDay ? '—' : 'إجازة (الجمعة)' }];
+}
 function renderAttendance(data) {
   const reps = (data.reps || []).filter(r => r.totals.salesMsgs || r.totals.customerMsgs);
   if (!reps.length) return '<p class="qcx-empty">مفيش رسايل في الفترة دي.</p>';
@@ -1964,27 +1977,35 @@ function renderAttendance(data) {
     const t = rep.totals;
     const rows = rep.days.map(d => `<tr class="${!d.isWorkDay && !d.salesMsgs ? 'att-dim' : ''}">
         <td><b>${escapeHtml(d.weekday)}</b><br><small>${escapeHtml(d.date.split('-').reverse().join('/'))}</small></td>
-        <td>${d.firstLabel}</td><td>${d.lastLabel}</td>
-        <td><div class="att-tags">${(d.tags || []).map(x => `<span class="att-pill att-pill-${x.cls}">${escapeHtml(x.text)}</span>`).join('')}</div></td>
+        <td>${d.shiftFirstLabel ?? d.firstLabel}</td><td>${d.shiftLastLabel ?? d.lastLabel}</td>
+        <td><div class="att-tags">${shiftTags(d).map(x => `<span class="att-pill att-pill-${x.cls}">${escapeHtml(x.text)}</span>`).join('')}</div></td>
         <td><div class="att-hours">${(d.hours || []).map(h => `<i class="att-h att-h-${h.cls}" title="الساعة ${escapeHtml(h.label)}: ${h.cls === 'active' ? `${h.sales} رسالة` : h.cls === 'neglect' ? `مفيش رد و${h.waitingMin} د انتظار` : h.cls === 'quiet' ? 'هادي' : h.cls === 'off' ? 'إجازة' : 'لسه'}">${h.hour % 12 || 12}</i>`).join('')}</div>
-          ${d.isWorkDay && d.shiftHours ? `<small class="att-range">${(d.activeRanges || []).length ? `نشط ${d.activeRanges.map(r => `من ${r.from} لـ ${r.to}`).join('، و')}` : 'مكانش نشط ولا ساعة'}<br><b>${d.activeHours} من ${d.shiftHours} ساعات نشاط</b></small>` : ''}</td>
-        <td>${d.shiftChats || '—'}</td>
-        <td class="${d.outsideChats ? 'att-c-ot' : ''}">${d.outsideChats || '—'}</td><td>${d.medianReplyMin === null ? '—' : d.medianReplyMin < 1 ? 'أقل من دقيقة' : dur(d.medianReplyMin)}</td>
+          ${d.isWorkDay && d.shiftHours ? `<small class="att-range">${(d.activeRanges || []).length ? `نشط ${d.activeRanges.map(r => `من ${r.from} لـ ${r.to}`).join('، و')}` : 'مكانش نشط ولا ساعة'}<br><b>${d.activeHours} من ${d.shiftHours} ساعات نشاط</b>${d.shiftWorkMin ? ` · شغل فعلي ${dur(d.shiftWorkMin)}` : ''}</small>` : ''}</td>
+        <td>${d.shiftChats || '—'}</td><td>${d.medianReplyMin === null ? '—' : d.medianReplyMin < 1 ? 'أقل من دقيقة' : dur(d.medianReplyMin)}</td>
       </tr>`).join('');
     return `<div class="att-card">
       <div class="att-head">
-        <div><h4>${escapeHtml(rep.accountName)}</h4><small>${rep.trackedFrom && data.days && rep.trackedFrom > data.days[0] ? `المراقبة بدأت ${escapeHtml(rep.trackedFrom.split('-').reverse().join('/'))} · ` : ''}اشتغل ${t.daysWorked} من ${t.workDays} يوم عمل · متوسط أول رسالة ${t.avgFirst} · آخر رسالة ${t.avgLast}</small></div>
-        <div class="att-kpis">
-          <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل 10 <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
-          <span class="${t.overtimeDays ? 'ot' : ''}">أوفر تايم: اشتغل بعد 6 <b>${t.overtimeDays ? `${dur(t.overtimeMin)}</b> <small>في ${daysAr(t.overtimeDays)}</small>` : '—</b>'}</span>
+        <div><h4>${escapeHtml(rep.accountName)}</h4><small>${rep.trackedFrom && data.days && rep.trackedFrom > data.days[0] ? `المراقبة بدأت ${escapeHtml(rep.trackedFrom.split('-').reverse().join('/'))} · ` : ''}اشتغل ${t.daysWorked} من ${t.workDays} يوم عمل</small></div>
+      </div>
+      <h5 class="att-section">🏢 الشغل جوه الشيفت (من ${escapeHtml(policy.start)} لـ ${escapeHtml(policy.end)})</h5>
+      <div class="att-kpis att-kpis-row">
+          <span>متوسط أول رسالة في الشيفت <b>${t.avgShiftFirst || '—'}</b></span>
+          <span>متوسط آخر رسالة في الشيفت <b>${t.avgShiftLast || '—'}</b></span>
+          <span>شغل فعلي جوه الشيفت <b>${dur(t.shiftWorkMin)}</b></span>
           <span class="${t.lateDays ? 'bad' : ''}">تأخير <b>${t.lateDays ? `${dur(t.lateMin)}</b> <small>في ${daysAr(t.lateDays)}</small>` : '—</b>'}</span>
           <span class="${t.slackDays ? 'bad' : ''}">تكاسل <b>${t.slackDays ? `${dur(t.slackMin)}</b> <small>في ${daysAr(t.slackDays)}</small>` : '—</b>'}</span>
           <span class="${t.absentDays ? 'bad' : ''}">غياب <b>${t.absentDays || '—'}</b></span>
           <span>ساعات نشاط <b>${t.activeHours} من ${t.shiftHours}</b></span>
-          <span class="${t.outsideChats ? 'ot' : ''}">شاتات برة المواعيد <b>${t.outsideChats || '—'}</b></span>
-        </div>
       </div>
-      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة</th><th>آخر رسالة</th><th>الحالة</th><th>ساعات العمل (من 10 ص لـ 6 م)</th><th>شاتات في الشيفت</th><th>شاتات برة المواعيد</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
+      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة في الشيفت</th><th>آخر رسالة في الشيفت</th><th>الحالة</th><th>ساعات العمل (من 10 ص لـ 6 م)</th><th>شاتات في الشيفت</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
+      <h5 class="att-section att-section-ot">⏰ البونص والأوفر تايم (الشغل برة مواعيد العمل)</h5>
+      <div class="att-kpis att-kpis-row">
+          <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل 10 <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
+          <span class="${t.overtimeDays ? 'ot' : ''}">أوفر تايم: اشتغل بعد 6 أو بالليل أو الجمعة <b>${t.overtimeDays ? `${dur(t.overtimeMin)}</b> <small>في ${daysAr(t.overtimeDays)}</small>` : '—</b>'}</span>
+          <span>إجمالي الشغل الفعلي برة المواعيد <b>${dur(t.outsideWorkMin)}</b> <small>${t.outsideMsgs || 0} رسالة</small></span>
+          <span class="${t.outsideChats ? 'ot' : ''}">شاتات برة المواعيد <b>${t.outsideChats || '—'}</b></span>
+      </div>
+      ${outsideDetailHtml(rep, dur, escapeHtml, 'att') || '<p class="qcx-empty">مشتغلش برة مواعيد العمل في الفترة دي.</p>'}
     </div>`;
   }).join('');
 }
@@ -1995,3 +2016,38 @@ window.openManagerPdf = function openManagerPdf() {
   const url = `/manager-report.html?period=${encodeURIComponent(currentPeriod || 'today')}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`;
   window.open(url, '_blank');
 };
+
+
+// تفاصيل كل مرة اشتغل فيها برة مواعيد العمل: الساعة بالظبط، المدة الفعلية، عدد الرسايل والطلاب
+function outsideDetailHtml(rep, dur, esc, prefix) {
+  const extra = 5;
+  const rows = [];
+  for (const d of rep.days || []) {
+    const list = d.outsideSessions || [];
+    if (!list.length) continue;
+    const totals = {};
+    for (const x of list) { const k = x.kind === 'offday' ? 'after' : x.kind; totals[k] = (totals[k] || 0) + x.minutes; }
+    list.forEach((x, i) => {
+      const k = x.kind === 'offday' ? 'after' : x.kind;
+      const counted = totals[k] >= extra;
+      const what = x.kind === 'before' ? 'بونص' : 'أوفر تايم';
+      rows.push(`<tr class="${i === 0 ? 'att-day-start' : ''}">
+        ${i === 0 ? `<td rowspan="${list.length}"><b>${esc(d.weekday)}</b><br><small>${esc(d.date.split('-').reverse().join('/'))}</small></td>` : ''}
+        <td>${esc(x.kindLabel)}</td>
+        <td class="num">${x.fromLabel === x.toLabel ? esc(x.fromLabel) : `من ${esc(x.fromLabel)} لـ ${esc(x.toLabel)}`}</td>
+        <td class="num"><b>${dur(x.minutes)}</b></td>
+        <td class="num">${x.msgs}</td>
+        <td class="num">${x.students || '—'}</td>
+        <td class="${counted ? `${prefix}-c-${x.kind === 'before' ? 'bonus' : 'ot'}` : `${prefix}-c-zero`}">${counted ? `محسوب ${what}` : `مش محسوب (أقل من ${extra} د)`}</td>
+      </tr>`);
+    });
+  }
+  if (!rows.length) return '';
+  const t = rep.totals || {};
+  return `<details class="${prefix}-outside" open>
+    <summary>كل مرة اشتغل فيها برة المواعيد بالتفصيل</summary>
+    <table class="${prefix === 'att' ? 'att-table' : ''}"><thead><tr><th>اليوم</th><th>إمتى</th><th>الوقت بالظبط</th><th>المدة الفعلية</th><th>رسايل السيلز</th><th>طلاب</th><th>الحساب</th></tr></thead>
+    <tbody>${rows.join('')}</tbody></table>
+    <small>المدة = من أول رسالة لآخر رسالة في المرة دي + دقيقة. الرد الواحد = دقيقة واحدة. الرسايل اللي بينها 15 دقيقة أو أقل تتحسب مرة واحدة متصلة.</small>
+  </details>`;
+}
