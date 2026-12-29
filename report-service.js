@@ -1629,7 +1629,8 @@ function workSessions(events, from, to) {
     if (e.chat) sessions[sessions.length - 1].chats.add(e.chat);
   }
   for (const x of sessions) {
-    x.minutes = Math.max(1, Math.round((x.to - x.from) / 60000) + 1);
+    // بالدقيقة زي ما الساعة مكتوبة (من 12:24 لـ 12:25 = 2 د)
+    x.minutes = Math.max(1, Math.floor(x.to / 60000) - Math.floor(x.from / 60000) + 1);
     x.students = x.chats.size;
     x.fromLabel = minutesToLabel(cairoParts(x.from).minutes);
     x.toLabel = minutesToLabel(cairoParts(x.to).minutes);
@@ -1861,12 +1862,12 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
           if (to - from < IDLE_GAP_MIN * 60000) continue;
           const points = [from, ...salesTs.filter(t => t > from && t < to), to];
           for (let i = 1; i < points.length; i++) {
-            const minutes = Math.round((points[i] - points[i - 1]) / 60000);
+            const minutes = Math.floor(points[i] / 60000) - Math.floor(points[i - 1] / 60000);
             if (minutes >= IDLE_GAP_MIN) gaps.push({ from: points[i - 1], to: points[i], minutes });
           }
         }
       }
-      const slackMin = gaps.reduce((s, g) => s + g.minutes, 0);
+      let slackMin = gaps.reduce((s, g) => s + g.minutes, 0);
 
       // فترات النشاط: الساعات المتتالية اللي بعت فيها رسايل جوه الشيفت (مثلاً من 10 ص لـ 1 م)
       const activeRanges = [];
@@ -1893,7 +1894,41 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
       const eveningMin = eveningWork.minutes;
       // الأوفر تايم المحسوب: كل جزء لوحده لازم يكون 5 دقايق شغل فعلي على الأقل
       const overtimeMin = (eveningMin >= EXTRA_MIN ? eveningMin : 0) + (nightMin >= EXTRA_MIN ? nightMin : 0);
-      // تفاصيل كل فترة: الساعة بالظبط، المدة الفعلية، عدد الرسايل والطلاب
+      // الشيفت دقيقة بدقيقة: كان شغال إمتى، وساكت إمتى (تكاسل لو في طالب مستني 30 د أو أكتر).
+      // كل دقيقة في الشيفت بتتحسب مرة واحدة بس، فمجموع الفترات = مدة الشيفت بالظبط.
+      const shiftTimeline = [];
+      const shiftSplit = { workMin: 0, slackMin: 0, quietMin: 0, beforeMin: 0, afterMin: 0, totalMin: 0 };
+      if (isWorkDay && shiftStarted) {
+        const M = ms => Math.floor(ms / 60000);
+        const startM = M(shiftStartMs), endM = Math.max(startM, M(Math.min(shiftEndMs, nowMs)));
+        shiftSplit.totalMin = endM - startM;
+        const lbl = m => minutesToLabel(cairoParts(m * 60000).minutes);
+        const works = shiftWork.sessions.map(x => ({ type: 'work', from: M(x.from), to: M(x.to) + 1, msgs: x.msgs, students: x.students }));
+        const firstW = works.length ? works[0].from : null, lastW = works.length ? works[works.length - 1].to : null;
+        const idleType = (from, to) => firstW === null ? 'none' : to <= firstW ? 'before' : from >= lastW ? 'after' : 'quiet';
+        const push = (type, from, to, extra = {}) => {
+          if (to <= from) return;
+          shiftTimeline.push({ type, fromLabel: lbl(from), toLabel: type === 'work' ? lbl(to - 1) : lbl(to), minutes: to - from, msgs: extra.msgs || 0, students: extra.students || 0 });
+        };
+        const segs = [...works, ...gaps.map(g => ({ type: 'slack', from: M(g.from), to: M(g.to) }))]
+          .sort((x, y) => x.from - y.from || (x.type === 'work' ? -1 : 1));
+        let cur = startM;
+        for (const sg of segs) {
+          const from = Math.max(sg.from, cur), to = Math.min(sg.to, endM);
+          if (to <= from) continue;
+          if (from > cur) push(idleType(cur, from), cur, from);
+          push(sg.type, from, to, sg);
+          cur = to;
+        }
+        if (cur < endM) push(idleType(cur, endM), cur, endM);
+        for (const x of shiftTimeline) {
+          const k = x.type === 'work' ? 'workMin' : x.type === 'slack' ? 'slackMin' : x.type === 'quiet' ? 'quietMin' : x.type === 'before' ? 'beforeMin' : 'afterMin';
+          shiftSplit[k] += x.minutes;
+        }
+      }
+      // التكاسل في الوسم = نفس دقايق الجدول بالظبط
+      if (shiftTimeline.length) slackMin = shiftSplit.slackMin;
+      const slackRanges = shiftTimeline.filter(x => x.type === 'slack');
       const msgsAr = n => n === 1 ? 'رسالة واحدة' : n === 2 ? 'رسالتين' : n <= 10 ? `${n} رسايل` : `${n} رسالة`;
       const studentsAr = n => n === 1 ? 'طالب واحد' : n === 2 ? 'طالبين' : n <= 10 ? `${n} طلاب` : `${n} طالب`;
       const timesAr = n => n === 1 ? 'مرة واحدة' : n === 2 ? 'مرتين' : `${n} مرات`;
@@ -1929,7 +1964,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
         if (earlyStartMin >= EXTRA_MIN) tags.push({ kind: 'bonus', cls: 'bonus', text: `اشتغل قبل 10: ${durationLabel(earlyStartMin)} فعلي (${span(morningWork)}) · بونص` });
         else if (morningWork.msgs) tags.push({ kind: 'outside', cls: 'dim', text: `رد قبل 10: ${durationLabel(earlyStartMin)} بس (${span(morningWork)}) · مش محسوب بونص (أقل من ${EXTRA_MIN} دقايق)` });
         if (isLate) tags.push({ kind: 'late', cls: 'bad', text: `اتأخر ${durationLabel(lateMin)} (أول رسالة ${minutesToLabel(d.first)}) · خصم` });
-        if (slackMin >= IDLE_GAP_MIN) tags.push({ kind: 'slack', cls: 'bad', text: `تكاسل ${durationLabel(slackMin)}: سكت ${gaps.length === 1 ? 'مرة' : gaps.length === 2 ? 'مرتين' : `${gaps.length} مرات`} وطلاب مستنيين (${[...gaps].sort((a, b) => a.from - b.from).slice(0, 3).map(g => `${minutesToLabel(cairoParts(g.from).minutes)}–${minutesToLabel(cairoParts(g.to).minutes)}`).join('، ')}${gaps.length > 3 ? '…' : ''}) · خصم` });
+        if (slackMin >= IDLE_GAP_MIN) tags.push({ kind: 'slack', cls: 'bad', text: `تكاسل ${durationLabel(slackMin)}: سكت ${timesAr(slackRanges.length)} وطلاب مستنيين (${slackRanges.slice(0, 3).map(g => `${g.fromLabel}–${g.toLabel}: ${durationLabel(g.minutes)}`).join('، ')}${slackRanges.length > 3 ? ` و${slackRanges.length - 3 === 1 ? 'مرة' : slackRanges.length - 3 === 2 ? 'مرتين' : `${slackRanges.length - 3} مرات`} كمان (في جدول الشيفت دقيقة بدقيقة)` : ''}) · خصم` });
         if (isEarlyLeave) tags.push({ kind: 'early_leave', cls: 'warn', text: `آخر رسالة ${minutesToLabel(d.last)} قبل 6 بـ ${durationLabel(earlyLeaveMin)}` });
         if (eveningMin >= EXTRA_MIN) tags.push({ kind: 'overtime', cls: 'ot', text: `اشتغل بعد 6: ${durationLabel(eveningMin)} فعلي (${span(eveningWork)}) · أوفر تايم` });
         else if (eveningWork.msgs) tags.push({ kind: 'outside', cls: 'dim', text: `رد بعد 6: ${durationLabel(eveningMin)} بس (${span(eveningWork)}) · مش محسوب أوفر تايم (أقل من ${EXTRA_MIN} دقايق)` });
@@ -1949,7 +1984,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
         first: d.first, last: d.last, firstLabel: minutesToLabel(d.first), lastLabel: minutesToLabel(d.last),
         shiftFirst, shiftLast, shiftFirstLabel: minutesToLabel(shiftFirst), shiftLastLabel: minutesToLabel(shiftLast), shiftMsgs: shiftTs.length,
         earlyStartMin, overtimeMin, outsideSessions, outsideWorkMin: earlyStartMin + eveningMin + nightMin, outsideMsgs: morningWork.msgs + eveningWork.msgs + nightWork.msgs,
-        shiftWorkMin: shiftWork.minutes, shiftSessions: shiftWork.sessions.length, lateMin: isLate ? lateMin : 0, earlyLeaveMin: isEarlyLeave ? earlyLeaveMin : 0, slackMin,
+        shiftWorkMin: shiftWork.minutes, shiftSessions: shiftWork.sessions.length, shiftTimeline, shiftSplit, lateMin: isLate ? lateMin : 0, earlyLeaveMin: isEarlyLeave ? earlyLeaveMin : 0, slackMin,
         tags, status: tags[0]?.text || '', statusCls: tags.find(t => t.cls === 'bad')?.cls || tags[0]?.cls || 'dim',
         hours, activeRanges: activeRanges.map(r => ({ from: hourLabel(r.from), to: hourLabel(r.to), hours: r.to - r.from })), activeHours: pastHours.filter(h => h.cls === 'active').length, neglectHours: pastHours.filter(h => h.cls === 'neglect').length, shiftHours: pastHours.length,
         gaps: gaps.sort((a, b) => b.minutes - a.minutes).slice(0, 5).map(g => ({ from: minutesToLabel(cairoParts(g.from).minutes), to: minutesToLabel(cairoParts(g.to).minutes), minutes: g.minutes })),
@@ -1990,7 +2025,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
         absentDays: workRows.filter(d => d.absent).length,
         bonusDays: countOf('bonus'), bonusMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'bonus')), 'earlyStartMin'),
         overtimeDays: countOf('overtime'), overtimeMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'overtime')), 'overtimeMin'),
-        outsideWorkMin: sumOf(dayRows, 'outsideWorkMin'), outsideMsgs: sumOf(dayRows, 'outsideMsgs'), shiftWorkMin: sumOf(dayRows, 'shiftWorkMin'),
+        outsideWorkMin: sumOf(dayRows, 'outsideWorkMin'), outsideMsgs: sumOf(dayRows, 'outsideMsgs'), shiftWorkMin: sumOf(dayRows, 'shiftWorkMin'), shiftSplit: ['workMin', 'slackMin', 'quietMin', 'beforeMin', 'afterMin', 'totalMin'].reduce((o, k) => { o[k] = dayRows.filter(r => (r.shiftTimeline || []).some(x => x.type === 'work')).reduce((sum, r) => sum + ((r.shiftSplit && r.shiftSplit[k]) || 0), 0); return o; }, {}),
         lateDays: countOf('late'), lateMin: sumOf(dayRows, 'lateMin'),
         slackDays: countOf('slack'), slackMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'slack')), 'slackMin'),
         earlyLeaveDays: countOf('early_leave'), earlyLeaveMin: sumOf(dayRows, 'earlyLeaveMin'),

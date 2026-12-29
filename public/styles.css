@@ -2274,3 +2274,13 @@ button.qcx-kpi.active { border-color:var(--accent-teal); box-shadow:0 0 0 1px va
 .att-section { margin: 14px 0 8px; font-size: 15px; font-weight: 800; color: #e2e8f0; padding-inline-start: 10px; border-inline-start: 3px solid #10b981; }
 .att-section-ot { border-inline-start-color: #a78bfa; margin-top: 22px; }
 .att-kpis-row { margin-bottom: 10px; justify-content: flex-start; }
+
+/* الشيفت دقيقة بدقيقة */
+.att-timeline tr.tl-work td:not([rowspan]) { color: #6ee7a8; }
+.att-timeline tr.tl-slack td:not([rowspan]) { color: #fca5a5; background: rgba(239, 68, 68, 0.07); }
+.att-timeline tr.tl-quiet td:not([rowspan]),
+.att-timeline tr.tl-before td:not([rowspan]) { color: #9aa3b2; }
+.tl-c-work { color: #6ee7a8; }
+.tl-c-slack { color: #fca5a5; }
+.tl-total { opacity: 0.7; }
+.att-timeline td.num { white-space: nowrap; }

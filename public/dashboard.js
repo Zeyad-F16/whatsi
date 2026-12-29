@@ -1979,8 +1979,8 @@ function renderAttendance(data) {
         <td><b>${escapeHtml(d.weekday)}</b><br><small>${escapeHtml(d.date.split('-').reverse().join('/'))}</small></td>
         <td>${d.shiftFirstLabel ?? d.firstLabel}</td><td>${d.shiftLastLabel ?? d.lastLabel}</td>
         <td><div class="att-tags">${shiftTags(d).map(x => `<span class="att-pill att-pill-${x.cls}">${escapeHtml(x.text)}</span>`).join('')}</div></td>
-        <td><div class="att-hours">${(d.hours || []).map(h => `<i class="att-h att-h-${h.cls}" title="الساعة ${escapeHtml(h.label)}: ${h.cls === 'active' ? `${h.sales} رسالة` : h.cls === 'neglect' ? `مفيش رد و${h.waitingMin} د انتظار` : h.cls === 'quiet' ? 'هادي' : h.cls === 'off' ? 'إجازة' : 'لسه'}">${h.hour % 12 || 12}</i>`).join('')}</div>
-          ${d.isWorkDay && d.shiftHours ? `<small class="att-range">${(d.activeRanges || []).length ? `نشط ${d.activeRanges.map(r => `من ${r.from} لـ ${r.to}`).join('، و')}` : 'مكانش نشط ولا ساعة'}<br><b>${d.activeHours} من ${d.shiftHours} ساعات نشاط</b>${d.shiftWorkMin ? ` · شغل فعلي ${dur(d.shiftWorkMin)}` : ''}</small>` : ''}</td>
+        <td><div class="att-hours">${(d.hours || []).map(h => `<i class="att-h att-h-${h.cls}" title="الساعة ${escapeHtml(h.label)}: ${h.cls === 'active' ? `فيها ${h.sales} رسالة (ولو رسالة واحدة الساعة بتتلون)` : h.cls === 'neglect' ? `مفيش رد و${h.waitingMin} د انتظار` : h.cls === 'quiet' ? 'هادي' : h.cls === 'off' ? 'إجازة' : 'لسه'}">${h.hour % 12 || 12}</i>`).join('')}</div>
+          ${d.isWorkDay && d.shiftHours ? `<small class="att-range">${splitLine(d.shiftSplit, dur)}</small>` : ''}</td>
         <td>${d.shiftChats || '—'}</td><td>${d.medianReplyMin === null ? '—' : d.medianReplyMin < 1 ? 'أقل من دقيقة' : dur(d.medianReplyMin)}</td>
       </tr>`).join('');
     return `<div class="att-card">
@@ -1995,9 +1995,11 @@ function renderAttendance(data) {
           <span class="${t.lateDays ? 'bad' : ''}">تأخير <b>${t.lateDays ? `${dur(t.lateMin)}</b> <small>في ${daysAr(t.lateDays)}</small>` : '—</b>'}</span>
           <span class="${t.slackDays ? 'bad' : ''}">تكاسل <b>${t.slackDays ? `${dur(t.slackMin)}</b> <small>في ${daysAr(t.slackDays)}</small>` : '—</b>'}</span>
           <span class="${t.absentDays ? 'bad' : ''}">غياب <b>${t.absentDays || '—'}</b></span>
-          <span>ساعات نشاط <b>${t.activeHours} من ${t.shiftHours}</b></span>
+          <span>ساكت من غير تكاسل <b>${dur((t.shiftSplit || {}).quietMin)}</b></span>
       </div>
       <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة في الشيفت</th><th>آخر رسالة في الشيفت</th><th>الحالة</th><th>ساعات العمل (من 10 ص لـ 6 م)</th><th>شاتات في الشيفت</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
+      <small class="att-note">المربعات بتتلون أخضر لو الساعة فيها ولو رسالة واحدة، فالساعة ممكن تكون خضرا وفيها تكاسل. الوقت الحقيقي بالدقايق في الجدول اللي تحت.</small>
+      ${shiftTimelineHtml(rep, dur, escapeHtml)}
       <h5 class="att-section att-section-ot">⏰ البونص والأوفر تايم (الشغل برة مواعيد العمل)</h5>
       <div class="att-kpis att-kpis-row">
           <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل 10 <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
@@ -2049,5 +2051,50 @@ function outsideDetailHtml(rep, dur, esc, prefix) {
     <table class="${prefix === 'att' ? 'att-table' : ''}"><thead><tr><th>اليوم</th><th>إمتى</th><th>الوقت بالظبط</th><th>المدة الفعلية</th><th>رسايل السيلز</th><th>طلاب</th><th>الحساب</th></tr></thead>
     <tbody>${rows.join('')}</tbody></table>
     <small>المدة = من أول رسالة لآخر رسالة في المرة دي + دقيقة. الرد الواحد = دقيقة واحدة. الرسايل اللي بينها 15 دقيقة أو أقل تتحسب مرة واحدة متصلة.</small>
+  </details>`;
+}
+
+
+// الشيفت دقيقة بدقيقة: كان شغال من كذا لكذا، وساكت/متكاسل من كذا لكذا
+const TIMELINE_TYPES = {
+  work: { label: 'شغال', cls: 'work' },
+  slack: { label: 'تكاسل: ساكت وفي طلاب مستنيين رد', cls: 'slack' },
+  quiet: { label: 'ساكت بس مش تكاسل (مفيش طالب مستني نص ساعة)', cls: 'quiet' },
+  before: { label: 'قبل أول رسالة في الشيفت', cls: 'before' },
+  after: { label: 'بعد آخر رسالة في الشيفت', cls: 'before' },
+  none: { label: 'مبعتش ولا رسالة', cls: 'before' }
+};
+function splitLine(sp, dur) {
+  if (!sp || !sp.totalMin) return '';
+  const parts = [`<b class="tl-c-work">شغل فعلي ${dur(sp.workMin)}</b>`];
+  if (sp.slackMin) parts.push(`<b class="tl-c-slack">تكاسل ${dur(sp.slackMin)}</b>`);
+  if (sp.quietMin) parts.push(`ساكت ${dur(sp.quietMin)}`);
+  if (sp.beforeMin) parts.push(`قبل أول رسالة ${dur(sp.beforeMin)}`);
+  if (sp.afterMin) parts.push(`بعد آخر رسالة ${dur(sp.afterMin)}`);
+  return `${parts.join(' · ')} <span class="tl-total">= ${dur(sp.totalMin)}</span>`;
+}
+function shiftTimelineHtml(rep, dur, esc) {
+  const rows = [];
+  for (const d of rep.days || []) {
+    const list = (d.shiftTimeline || []);
+    if (!list.some(x => x.type === 'work' || x.type === 'slack')) continue;
+    list.forEach((x, i) => {
+      const t = TIMELINE_TYPES[x.type] || TIMELINE_TYPES.quiet;
+      rows.push(`<tr class="tl-row tl-${t.cls}${i === 0 ? ' att-day-start' : ''}">
+        ${i === 0 ? `<td rowspan="${list.length}"><b>${esc(d.weekday)}</b><br><small>${esc(d.date.split('-').reverse().join('/'))}</small><br><small>${splitLine(d.shiftSplit, dur)}</small></td>` : ''}
+        <td class="num">${x.fromLabel === x.toLabel ? `الساعة ${esc(x.fromLabel)}` : `من ${esc(x.fromLabel)} لـ ${esc(x.toLabel)}`}</td>
+        <td class="num"><b>${dur(x.minutes)}</b></td>
+        <td>${esc(t.label)}</td>
+        <td class="num">${x.type === 'work' ? x.msgs : '—'}</td>
+        <td class="num">${x.type === 'work' ? (x.students || '—') : '—'}</td>
+      </tr>`);
+    });
+  }
+  if (!rows.length) return '';
+  return `<details class="att-outside att-timeline" open>
+    <summary>الشيفت دقيقة بدقيقة: كان شغال إمتى ومتكاسل إمتى</summary>
+    <table class="att-table"><thead><tr><th>اليوم</th><th>الوقت بالظبط</th><th>المدة</th><th>كان بيعمل إيه</th><th>رسايل السيلز</th><th>طلاب</th></tr></thead>
+    <tbody>${rows.join('')}</tbody></table>
+    <small>شغال = رسايل ورا بعض بينها 15 دقيقة أو أقل (المدة من أول رسالة لآخر رسالة + دقيقة). تكاسل = 30 دقيقة أو أكتر من غير ولا رسالة وفي طالب مستني رد. ساكت = مفيش رسايل بس مفيش طالب مستني نص ساعة. مجموع الفترات = مدة الشيفت.</small>
   </details>`;
 }

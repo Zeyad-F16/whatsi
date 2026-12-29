@@ -87,7 +87,7 @@
 
   function activityKpis(t) {
     return `<div class="kpis">
-      ${kpi(t.shiftHours ? `${t.activeHours} من ${t.shiftHours}` : '—', `ساعة كان بيرد فيها جوه الشيفت${t.activePct !== null ? ` · ${t.activePct}%` : ''}`, t.activePct === null ? '' : t.activePct >= 75 ? 'good' : t.activePct >= 50 ? 'warn' : 'bad')}
+      ${kpi(t.shiftHours ? `${t.activeHours} من ${t.shiftHours}` : '—', `ساعة فيها ولو رسالة واحدة جوه الشيفت (مش وقت شغل فعلي)${t.activePct !== null ? ` · ${t.activePct}%` : ''}`, t.activePct === null ? '' : t.activePct >= 75 ? 'good' : t.activePct >= 50 ? 'warn' : 'bad')}
       ${kpi(t.neglectHours, 'ساعة مردّش فيها وكان في طلاب مستنيين', t.neglectHours ? 'bad' : 'good')}
       ${kpi(t.shiftChats, 'شات رد عليه جوه الشيفت (مجموع الأيام)')}
       ${t.team ? kpi(t.unreplied, 'طالب آخر رسالة منه ومحدش رد', t.unreplied ? 'warn' : 'good')
@@ -205,11 +205,56 @@
     const rows = days.map(d => `<tr>
       <td><b>${esc(d.weekday)}</b> <small>${fmtDate(d.date).slice(0, 5)}</small>${d.gaps.length ? `<div class="gaps">${d.gaps.slice(0, 2).map(g => `سكت من ${g.from} لـ ${g.to}`).join('<br>')}</div>` : ''}</td>
       ${d.hours.map(h => `<td class="h ${h.cls}" title="${h.waitingMin} د انتظار">${h.cls === 'active' ? h.sales : h.cls === 'neglect' ? '✕' : ''}</td>`).join('')}
-      <td class="sum">${d.isWorkDay && d.shiftHours ? `<b>${d.activeHours} من ${d.shiftHours} ساعات</b>${(d.activeRanges || []).length ? `<br><small>${d.activeRanges.map(r => `من ${r.from} لـ ${r.to}`).join('<br>')}</small>` : ''}${d.neglectHours ? `<br><span class="c-bad">${d.neglectHours} من غير رد</span>` : ''}` : '—'}</td>
+      <td class="sum">${d.isWorkDay && d.shiftHours ? splitLine(d.shiftSplit, '<br>') : '—'}</td>
     </tr>`).join('');
     return `<h3>النشاط ساعة بساعة جوه الشيفت (من 10 ص لـ 6 م)</h3>
-      <div class="legend"><span><i class="h active"></i>بيرد (الرقم = عدد رسايله)</span><span><i class="h neglect"></i>مبعتش ولا رسالة وفي طالب مستني</span><span><i class="h quiet"></i>هادي: مفيش طلاب مستنيين</span><span><i class="h off"></i>إجازة</span></div>
-      <table class="heat"><thead><tr><th>اليوم</th>${head}<th>نشاط</th></tr></thead><tbody>${rows}</tbody></table>`;
+      <div class="legend"><span><i class="h active"></i>فيها ولو رسالة (الرقم = عدد رسايله)</span><span><i class="h neglect"></i>مبعتش ولا رسالة وفي طالب مستني</span><span><i class="h quiet"></i>هادي: مفيش طلاب مستنيين</span><span><i class="h off"></i>إجازة</span></div>
+      <table class="heat"><thead><tr><th>اليوم</th>${head}<th>الوقت الحقيقي بالدقايق</th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="note">الساعة بتتلون لو فيها ولو رسالة واحدة، فممكن تبقى ملونة وفيها تكاسل. الوقت الحقيقي بالدقايق في الجدول اللي بعده.</p>`;
+  }
+
+  // الشيفت دقيقة بدقيقة: شغال من كذا لكذا، ومتكاسل من كذا لكذا
+  const TL = {
+    work: { label: 'شغال', cls: 'c-good' },
+    slack: { label: 'تكاسل: ساكت وفي طلاب مستنيين رد', cls: 'c-bad' },
+    quiet: { label: 'ساكت بس مش تكاسل (مفيش طالب مستني نص ساعة)', cls: 'c-muted' },
+    before: { label: 'قبل أول رسالة في الشيفت', cls: 'c-muted' },
+    after: { label: 'بعد آخر رسالة في الشيفت', cls: 'c-muted' },
+    none: { label: 'مبعتش ولا رسالة', cls: 'c-muted' }
+  };
+  function splitLine(sp, sep = ' · ') {
+    if (!sp || !sp.totalMin) return '—';
+    const parts = [`<b class="c-good">شغل فعلي ${durLabel(sp.workMin)}</b>`];
+    if (sp.slackMin) parts.push(`<b class="c-bad">تكاسل ${durLabel(sp.slackMin)}</b>`);
+    if (sp.quietMin) parts.push(`ساكت ${durLabel(sp.quietMin)}`);
+    if (sp.beforeMin) parts.push(`قبل أول رسالة ${durLabel(sp.beforeMin)}`);
+    if (sp.afterMin) parts.push(`بعد آخر رسالة ${durLabel(sp.afterMin)}`);
+    return `${parts.join(sep)}${sep}<small>المجموع ${durLabel(sp.totalMin)}</small>`;
+  }
+  function shiftTimelineTable(rep) {
+    const rows = [];
+    for (const d of rep.days) {
+      const list = d.shiftTimeline || [];
+      if (!list.some(x => x.type === 'work' || x.type === 'slack')) continue;
+      list.forEach((x, i) => {
+        const t = TL[x.type] || TL.quiet;
+        rows.push(`<tr class="${i === 0 ? 'day-start' : ''}${x.type === 'slack' ? ' row-bad' : ''}">
+          ${i === 0 ? `<td rowspan="${list.length}"><b>${esc(d.weekday)}</b><br><small>${fmtDate(d.date)}</small><br><small>${splitLine(d.shiftSplit, '<br>')}</small></td>` : ''}
+          <td class="num">${x.fromLabel === x.toLabel ? `الساعة ${esc(x.fromLabel)}` : `من ${esc(x.fromLabel)} لـ ${esc(x.toLabel)}`}</td>
+          <td class="num"><b>${durLabel(x.minutes)}</b></td>
+          <td class="${t.cls}">${t.label}</td>
+          <td class="num">${x.type === 'work' ? x.msgs : '—'}</td>
+          <td class="num">${x.type === 'work' ? (x.students || '—') : '—'}</td>
+        </tr>`);
+      });
+    }
+    if (!rows.length) return '';
+    return `<h3>الشيفت دقيقة بدقيقة: كان شغال إمتى ومتكاسل إمتى</h3>
+      <table class="compact">
+        <thead><tr><th style="width:16%">اليوم</th><th>الوقت بالظبط</th><th>المدة</th><th>كان بيعمل إيه</th><th>رسايل السيلز</th><th>طلاب</th></tr></thead>
+        <tbody>${rows.join('')}</tbody>
+      </table>
+      <p class="note">شغال = رسايل ورا بعض بينها 15 دقيقة أو أقل (المدة من أول رسالة لآخر رسالة + دقيقة). تكاسل = 30 دقيقة أو أكتر من غير ولا رسالة وفي طالب مستني رد. ساكت = مفيش رسايل بس مفيش طالب مستني نص ساعة. مجموع الفترات = مدة الشيفت.</p>`;
   }
 
   function dealsSection(rep) {
@@ -434,12 +479,18 @@
       <h2 class="sec">🏢 الشغل جوه الشيفت (من ${rep.schedule.startLabel} لـ ${rep.schedule.endLabel})</h2>
       ${attendanceTable(rep)}
       ${hoursHeatmap(rep)}
+      ${shiftTimelineTable(rep)}
       <h3>هل كان شغال فعلًا؟</h3>
+      <div class="kpis">
+        ${kpi(durLabel((t.shiftSplit || {}).workMin), 'شغل فعلي جوه الشيفت', 'good')}
+        ${kpi((t.shiftSplit || {}).slackMin ? durLabel(t.shiftSplit.slackMin) : '—', 'تكاسل: ساكت وفي طلاب مستنيين', (t.shiftSplit || {}).slackMin ? 'bad' : 'good')}
+        ${kpi(durLabel((t.shiftSplit || {}).quietMin), 'ساكت بس مش تكاسل')}
+        ${kpi(durLabel(((t.shiftSplit || {}).beforeMin || 0) + ((t.shiftSplit || {}).afterMin || 0)), 'قبل أول رسالة وبعد آخر رسالة')}
+      </div>
       ${activityKpis(t)}
       <div class="kpis">
         ${kpi(t.avgShiftFirst || '—', 'متوسط أول رسالة في الشيفت')}
         ${kpi(t.avgShiftLast || '—', 'متوسط آخر رسالة في الشيفت')}
-        ${kpi(durLabel(t.shiftWorkMin), 'شغل فعلي جوه الشيفت')}
         ${kpi(t.unreplied, 'طالب آخر رسالة منه ومحدش رد', t.unreplied ? 'warn' : 'good')}
       </div>
       <h2 class="sec ot">⏰ البونص والأوفر تايم (الشغل برة مواعيد العمل)</h2>
