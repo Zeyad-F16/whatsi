@@ -1,8 +1,8 @@
-import { ArrowLeft, Copy, Mic } from 'lucide-react';
+import { ArrowLeft, Copy } from 'lucide-react';
 import { motion, MotionGlobalConfig } from 'motion/react';
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { copyText } from '../lib/copy';
-import { clock, dayLong, latin, length, num, stamp } from '../lib/format';
+import { clock, dayLong, latin, num, stamp } from '../lib/format';
 import { SEVERITIES } from '../lib/alerts';
 import { AXES, CONDUCT, DEALS, PACKAGES, STAGES, UNANSWERED, VIOLATIONS, humanize } from '../lib/labels';
 import { band, type Qc, type Question } from '../lib/qc';
@@ -12,6 +12,7 @@ import { IconButton } from './Button';
 import { useFeedback } from './Feedback';
 import { Bar, Steps } from './Meters';
 import { EASE, Num } from './Motion';
+import { VoicePlayer } from './VoicePlayer';
 
 export type Message = { id: string; type: 'text' | 'audio'; sender: string; text: string; transcript: string; durationSec: number; displayTime: string; date: string };
 export type FullChat = {
@@ -219,7 +220,7 @@ export function Thread({ data: { chat, messages }, target }: { data: FullChat; t
             <li id={`msg-${key}`} className={`relative w-fit max-w-[85%] ${sales ? '' : 'ms-auto'}`}>
               {target?.key === key && <motion.span key={target.at} aria-hidden="true" className="pointer-events-none absolute -inset-1.5 rounded-xl border-2 border-mark-bad" initial={{ opacity: 0 }} animate={{ opacity: [0, 1, 1, 0] }} transition={{ duration: 2.4, times: [0, 0.15, 0.7, 1] }} />}
               <div className={`rounded-lg px-4 py-2.5 ${sales ? 'rounded-ss-sm bg-action text-on-action' : 'rounded-se-sm bg-subtle'}`}>
-                {m.type === 'audio' && <p className={`mb-1 flex items-center gap-1.5 text-xs ${sales ? 'text-on-action-muted' : 'text-muted'}`}><Mic size={14} aria-hidden="true" />فويس {m.durationSec > 0 && <span className="tabular-nums">{length(m.durationSec)}</span>}</p>}
+                {m.type === 'audio' && <VoicePlayer id={m.id} seconds={m.durationSec} dark={sales} className="mb-2 mt-1" />}
                 <p dir="auto" className="whitespace-pre-wrap break-words">{m.type === 'audio' ? m.transcript || 'الفويس لسه متفرّغش' : m.text}</p>
                 <p className={`mt-0.5 text-xs ${sales ? 'text-on-action-muted' : 'text-muted'}`}><span className="sr-only">{sales ? 'السيلز، ' : 'الطالب، '}</span>{clock(m.displayTime)}</p>
               </div>

@@ -10,6 +10,9 @@ import { Filters } from '../components/Filters';
 import { EASE, GLIDE, Num, Reveal, Segmented, useSeen } from '../components/Motion';
 import { OfflineNotice, PendingNotice } from '../components/Notices';
 import { SearchBox } from '../components/SearchBox';
+import { VoicePlayer } from '../components/VoicePlayer';
+import { useFeedback } from '../components/Feedback';
+import { api, ApiError } from '../lib/api';
 import { ALERT_TYPES, SEVERITIES, alertTitle, buildAlerts, type Alert } from '../lib/alerts';
 import { periodRange, rangeLabel, useFilters } from '../lib/filters';
 import { count, length, norm, num, when } from '../lib/format';
@@ -113,6 +116,21 @@ const VOICE_FILTERS = [
 function VoicesView({ voices, show, onShow, onOpen }: { voices: Voice[]; show: string | null; onShow: (key: string | null) => void; onOpen: Open }) {
   const [limit, setLimit] = useState(PAGE);
   const [text, setText] = useState('');
+  const { toast } = useFeedback();
+  const [retried, setRetried] = useState<Set<string>>(new Set());
+  const [sending, setSending] = useState<string | null>(null);
+  async function transcribe(id: string) {
+    setSending(id);
+    try {
+      const { count: queued } = await api<{ count: number }>('/audio/retry', { method: 'POST', body: { audioIds: [id] } });
+      if (queued) setRetried((prev) => new Set(prev).add(id));
+      toast(queued ? 'واتسي هيفرّغ الفويس تاني خلال دقايق.' : 'الفويس ده مش محتاج إعادة تفريغ.');
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : 'الطلب متبعتش. جرّب تاني.', true);
+    } finally {
+      setSending(null);
+    }
+  }
   const filter = VOICE_FILTERS.find((f) => f.key === show) ?? VOICE_FILTERS[0];
   const wanted = norm(text.trim());
   const shown = useMemo(() => voices.filter(filter.test).filter((v) => !wanted || norm(`${v.customerName} ${v.accountName} ${v.transcript} ${v.tone} ${v.customerPhone}`).includes(wanted))
@@ -139,7 +157,7 @@ function VoicesView({ voices, show, onShow, onOpen }: { voices: Voice[]; show: s
                       <span className="text-muted">لـ <bdi>{(v.sender === 'sales' ? v.customerName || v.customerPhone : v.accountName) || 'رقم غير معروف'}</bdi></span>
                       {v.abusive && <Pill tone="danger">كلام مسيء</Pill>}
                     </span>
-                    <span dir="auto" className={`mt-1 line-clamp-3 break-words ${v.transcript ? '' : 'text-muted'}`}>{v.transcript ? `«${v.transcript}»` : v.failed ? 'واتسي معرفش يفرّغ الفويس ده. اسمعه من واتساب.' : 'الفويس لسه بيتفرّغ.'}</span>
+                    <span dir="auto" className={`mt-1 line-clamp-3 break-words ${v.transcript ? '' : 'text-muted'}`}>{v.transcript ? `«${v.transcript}»` : v.failed ? retried.has(v.id) ? 'واتسي هيفرّغه تاني خلال دقايق.' : 'واتسي معرفش يفرّغ الفويس ده.' : 'الفويس لسه بيتفرّغ.'}</span>
                     <span className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-muted">
                       <span className="flex items-center gap-1"><Mic size={14} aria-hidden="true" />{v.durationSec ? <span className="tabular-nums"><span className="sr-only">المدة </span>{length(v.durationSec)}</span> : 'المدة مش معروفة'}</span>
                       {v.tone && <span>النبرة: {v.tone}</span>}
@@ -147,6 +165,10 @@ function VoicesView({ voices, show, onShow, onOpen }: { voices: Voice[]; show: s
                     </span>
                   </span>
                 </button>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 ps-16 pe-3 pb-3">
+                  <VoicePlayer id={v.id} seconds={v.durationSec} />
+                  {v.failed && !retried.has(v.id) && <Button variant="secondary" disabled={sending === v.id} onClick={() => transcribe(v.id)}>إعادة التفريغ</Button>}
+                </div>
               </motion.li>
             ))}
           </ul>

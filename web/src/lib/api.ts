@@ -53,18 +53,20 @@ export async function api<T>(path: string, options: { method?: string; body?: un
   return data as T;
 }
 
-/** تنزيل ملف محتاج تسجيل دخول. لو الملف نزل ناقص بيرمي خطأ بدل ما يتحفظ. */
-export async function download(path: string, name: string) {
-  let blob: Blob;
+/** ملف محتاج تسجيل دخول. لو نزل ناقص بيرمي خطأ. */
+export async function fetchBlob(path: string) {
+  let status = 0;
   try {
     const res = await fetch(`/api${path}`, { headers: { Authorization: `Bearer ${getToken() ?? ''}` } });
-    if (res.status === 401) onUnauthorized();
-    if (!res.ok) throw new Error();
-    blob = await res.blob();
-  } catch {
-    throw new ApiError('الملف منزلش. راجع الاتصال وجرّب تاني.', 0);
-  }
-  saveFile(blob, name);
+    status = res.status;
+    if (status === 401) onUnauthorized();
+    if (res.ok) return await res.blob();
+  } catch { /* نفس الرسالة تحت */ }
+  throw new ApiError('الملف منزلش. راجع الاتصال وجرّب تاني.', status);
+}
+
+export async function download(path: string, name: string) {
+  saveFile(await fetchBlob(path), name);
 }
 
 export function saveFile(blob: Blob, name: string) {
