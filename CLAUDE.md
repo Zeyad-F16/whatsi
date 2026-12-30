@@ -1,8 +1,7 @@
 # واتسي — قواعد الشغل على الواجهة
 
 ## المشروع
-- `web/`: الواجهة الجديدة (React + Vite + TypeScript + Tailwind)، بتتعرض على `/v2`. الشغل كله على branch `ui-ux` وفي الآخر merge على `whatsi`.
-- `public/`: الداشبورد القديم. مرجع للبيانات والوظايف بس، ومنشيلوش غير لما كل حاجة فيه تتنقل.
+- `web/`: الواجهة الوحيدة (React + Vite + TypeScript + Tailwind)، بتتعرض على `/`. السيرفر بيعرض `web/dist`، فلازم `npm run build:web` بعد أي تعديل عليها. القديمة (`public/`) اتشالت.
 - `server.js` + `report-service.js` + `database.js`: الـ API. `main.js` + `preload.js` + `renderer.js`: برنامج الديسكتوب اللي على الـ VNC، بره نطاق الشغل ده.
 - التشغيل: `npm run dev` للسيرفر (3050)، و`npm run dev:web` للواجهة (5173)، و`npm run db:seed:demo` لبيانات وهمية بتاريخ النهارده.
 

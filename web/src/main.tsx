@@ -11,7 +11,7 @@ MotionGlobalConfig.skipAnimations = matchMedia('(prefers-reduced-motion: reduce)
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <BrowserRouter basename="/v2/">
+    <BrowserRouter>
       <AuthProvider><FeedbackProvider><App /></FeedbackProvider></AuthProvider>
     </BrowserRouter>
   </StrictMode>,

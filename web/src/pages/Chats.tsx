@@ -62,7 +62,7 @@ function SearchResults({ q, local, activeId, onOpen }: { q: string; local: Chat[
 }
 
 /** بيبدأ من آخر رسالة، وبيفضل تحت لما رسالة جديدة توصل لو المستخدم كان تحت. */
-function ThreadPane({ data, target }: { data: FullChat; target: Target }) {
+function ThreadPane({ data, target, onChanged }: { data: FullChat; target: Target; onChanged: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [low, setLow] = useState(true);
   const down = (behavior: ScrollBehavior) => ref.current?.scrollTo({ top: ref.current.scrollHeight, behavior });
@@ -71,7 +71,7 @@ function ThreadPane({ data, target }: { data: FullChat; target: Target }) {
   return (
     <div className="relative min-h-0 flex-1">
       <div ref={ref} tabIndex={0} role="region" aria-label="رسايل الشات" onScroll={(e) => { const el = e.currentTarget; setLow(el.scrollHeight - el.scrollTop - el.clientHeight < 80); }} className="h-full overflow-y-auto overscroll-contain px-4 pb-5 sm:px-6">
-        <Thread data={data} target={target} />
+        <Thread data={data} target={target} onChanged={onChanged} />
       </div>
       <motion.button type="button" aria-label="آخر الشات" title="آخر الشات" tabIndex={low ? -1 : 0} aria-hidden={low} onClick={() => down('smooth')} initial={false} animate={{ opacity: low ? 0 : 1, y: low ? 8 : 0 }} transition={{ duration: 0.15 }}
         className={`absolute bottom-4 left-1/2 -ms-5 flex size-10 -translate-x-1/2 items-center justify-center rounded-full bg-surface shadow-pop ${low ? 'pointer-events-none' : ''}`}><ArrowDown size={18} /></motion.button>
@@ -80,7 +80,7 @@ function ThreadPane({ data, target }: { data: FullChat; target: Target }) {
 }
 
 function ChatPane({ chatId, accountId, version, onBack, move }: { chatId: string; accountId: string | null; version: number; onBack: () => void; move: ReactNode }) {
-  const { data, error, retry } = useChat(chatId, accountId, version);
+  const { data, error, retry, refresh } = useChat(chatId, accountId, version);
   const [tab, setTab] = useState<'chat' | 'review'>('chat');
   const [target, setTarget] = useState<Target>(null);
   const back = <IconButton label="رجوع للشاتات" className="lg:hidden" onClick={onBack}><ArrowRight size={18} /></IconButton>;
@@ -94,9 +94,9 @@ function ChatPane({ chatId, accountId, version, onBack, move }: { chatId: string
         {move}
       </div>
       <div className="flex min-h-0 flex-1">
-        <div className={`min-w-0 flex-1 flex-col ${tab === 'chat' ? 'flex' : 'hidden'} xl:flex`}><ThreadPane data={data} target={target} /></div>
+        <div className={`min-w-0 flex-1 flex-col ${tab === 'chat' ? 'flex' : 'hidden'} xl:flex`}><ThreadPane data={data} target={target} onChanged={refresh} /></div>
         <aside aria-label="تقييم واتسي" className={`min-h-0 w-full overflow-y-auto border-line px-4 pt-1 pb-6 sm:px-6 xl:block xl:w-92 xl:shrink-0 xl:border-s 2xl:w-108 ${tab === 'review' ? 'block' : 'hidden'}`}>
-          <Evaluation data={data} onShow={(key) => { setTab('chat'); setTarget({ key, at: Date.now() }); }} />
+          <Evaluation data={data} onChanged={refresh} onShow={(key) => { setTab('chat'); setTarget({ key, at: Date.now() }); }} />
         </aside>
       </div>
     </motion.div>

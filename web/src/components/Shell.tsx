@@ -3,7 +3,9 @@ import { AnimatePresence } from 'motion/react';
 import { useState } from 'react';
 import { NavLink, Outlet, useLocation, useSearchParams } from 'react-router';
 import { useAuth } from '../lib/auth';
+import { ManagerAlertsProvider, useManagerAlerts } from '../lib/managerAlerts';
 import { Avatar } from './Box';
+import { CaptureNotice } from './CaptureNotice';
 import { useFeedback } from './Feedback';
 import { Popover, menuItem } from './Popover';
 import { Sheet } from './Sheet';
@@ -38,13 +40,24 @@ function UserMenu({ compact = false }: { compact?: boolean }) {
   );
 }
 
-export function Shell() {
+/** عدد التنبيهات الفورية اللي لسه متشافتش، فوق أيقونة التنبيهات. */
+function AlertCount({ n }: { n: number }) {
+  if (!n) return null;
+  return <span className="absolute -top-1.5 -end-2.5 flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-mark-bad px-1 text-xs leading-none font-medium text-on-action tabular-nums"><span className="sr-only">تنبيهات جديدة: </span>{n > 99 ? '+99' : n}</span>;
+}
+
+export const Shell = () => <ManagerAlertsProvider><Frame /></ManagerAlertsProvider>;
+
+function Frame() {
+  const { unseen } = useManagerAlerts();
   // الفترة والسيلز بيفضلوا زي ما هم بين الشاشات.
   const [params] = useSearchParams();
   const { user } = useAuth();
   const shown = user?.isBoardMember ? [...links, settings] : links;
   const kept = new URLSearchParams([...params].filter(([key]) => key === 'period' || key === 'rep')).toString();
-  const link = (to: string) => ({ pathname: to, search: kept });
+  // لو فيه تنبيه فوري جديد، الشاشة بتفتح عليه على طول.
+  const link = (to: string) => ({ pathname: to, search: to === '/alerts' && unseen ? `${kept}${kept && '&'}list=now` : kept });
+  const badge = (to: string) => to === '/alerts' && <AlertCount n={unseen} />;
   const mark = <img src={`${import.meta.env.BASE_URL}whatsi-mark.png`} alt="" className="h-6 w-auto shrink-0" />;
   const { pathname } = useLocation();
   const [more, setMore] = useState(false);
@@ -60,7 +73,7 @@ export function Shell() {
       </header>
       <nav aria-label="القائمة الرئيسية" className="fixed inset-x-0 bottom-0 z-30 safe-x safe-b border-t border-line bg-surface rail:hidden">
         <ul className="mx-auto flex max-w-2xl">
-          {tabs.map(({ to, label, icon: Icon }) => <li key={to} className="flex-1"><NavLink to={link(to)} end className={({ isActive }) => tab(isActive)}>{({ isActive }) => <><span className={pill(isActive)}><Icon size={20} aria-hidden="true" /></span>{label}</>}</NavLink></li>)}
+          {tabs.map(({ to, label, icon: Icon }) => <li key={to} className="flex-1"><NavLink to={link(to)} end className={({ isActive }) => tab(isActive)}>{({ isActive }) => <><span className={pill(isActive)}><span className="relative"><Icon size={20} aria-hidden="true" />{badge(to)}</span></span>{label}</>}</NavLink></li>)}
           <li className="flex-1"><button type="button" aria-haspopup="dialog" aria-expanded={more} onClick={() => setMore(true)} className={tab(restActive)}><span className={pill(restActive)}><Ellipsis size={20} aria-hidden="true" /></span>المزيد</button></li>
         </ul>
       </nav>
@@ -80,7 +93,7 @@ export function Shell() {
             {shown.map(({ to, label, icon: Icon }) => (
               <li key={to}>
                 <NavLink to={link(to)} end className={({ isActive }) => `flex h-12 items-center gap-4 rounded-md px-4 transition-colors ${isActive ? 'bg-action font-medium text-on-action' : 'text-muted hover:bg-subtle hover:text-ink'}`}>
-                  <Icon size={20} className="shrink-0" aria-hidden="true" /><span className={railText}>{label}</span>
+                  <span className="relative shrink-0"><Icon size={20} aria-hidden="true" />{badge(to)}</span><span className={railText}>{label}</span>
                 </NavLink>
               </li>
             ))}
@@ -88,7 +101,7 @@ export function Shell() {
         </nav>
         <UserMenu />
       </aside>
-      <main className="min-w-0 p-4 md:p-6"><Outlet /></main>
+      <main className="min-w-0 p-4 md:p-6"><CaptureNotice /><Outlet /></main>
     </div>
   );
 }

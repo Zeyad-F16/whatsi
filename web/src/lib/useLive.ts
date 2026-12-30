@@ -3,6 +3,8 @@ import { api } from './api';
 
 const REFRESH_GAP = 20_000;
 const POLL = 90_000;
+/** بيتبعت على window لما تنبيه فوري يوصل. */
+export const LIVE_ALERT = 'whatsi:alert';
 
 /** version بتزيد لما رسايل جديدة توصل (مرة كل 20 ثانية بالكتير)، أو كل 90 ثانية احتياطي.
     الاتصال بيتقفل لما التاب يستخبى: المتصفح بيسمح بـ 6 اتصالات للسيرفر، فالتابات المفتوحة كانت بتعلّق الصفحة. */
@@ -50,6 +52,7 @@ export function useLive() {
       source.onmessage = (event) => {
         const type = (JSON.parse(event.data) as { type?: string }).type;
         if (type === 'new_events' || type === 'batch_unread_updated') schedule();
+        if (type === 'manager_alert') window.dispatchEvent(new Event(LIVE_ALERT));
       };
       // انقطاع ثواني عادي وبيرجع لوحده، فمبنقولش غير لو طوّل.
       source.onerror = () => { source?.close(); source = undefined; again(); };

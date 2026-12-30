@@ -7,6 +7,7 @@ import { Button } from '../components/Button';
 import { ChatDetail } from '../components/ChatDetail';
 import { Drawer } from '../components/Drawer';
 import { Filters } from '../components/Filters';
+import { InstantAlerts } from '../components/InstantAlerts';
 import { EASE, GLIDE, Num, Reveal, Segmented, useSeen } from '../components/Motion';
 import { OfflineNotice, PendingNotice } from '../components/Notices';
 import { SearchBox } from '../components/SearchBox';
@@ -18,6 +19,7 @@ import { periodRange, rangeLabel, useFilters } from '../lib/filters';
 import { count, length, norm, num, when } from '../lib/format';
 import { humanize } from '../lib/labels';
 import type { Activity, Chat, Voice } from '../lib/qc';
+import { useManagerAlerts } from '../lib/managerAlerts';
 import { useApi } from '../lib/useApi';
 import { useHeld } from '../lib/useHeld';
 import { useLive } from '../lib/useLive';
@@ -193,12 +195,16 @@ export function Alerts() {
 
   const alerts = useMemo(() => (qc && activity ? buildAlerts(qc.chats, activity.abuse) : null), [qc, activity]);
   const onVoices = list === 'voices';
+  const onNow = list === 'now';
+  const { unseen } = useManagerAlerts();
   const ready = onVoices ? voices : alerts;
   const retry = () => { qcNow.retry(); activityNow.retry(); voicesNow.retry(); };
   const onOpen: Open = (chatId, accountId, m) => update({ chat: chatId, chatRep: accountId, msg: m });
 
   let body: ReactNode;
-  if (!ready) {
+  if (onNow) {
+    body = <InstantAlerts rep={rep} show={show} onShow={(key) => update({ show: key })} onOpen={(a) => update({ chat: a.chat_id, chatRep: a.account_id, msg: null })} />;
+  } else if (!ready) {
     body = error ? <Box title={onVoices ? 'الفويسات' : 'التنبيهات'}><LoadError message={error} onRetry={retry} /></Box> : (
       <div role="status" className="grid gap-4 xl:grid-cols-3"><span className="sr-only">جاري تحميل التنبيهات</span>{[0, 1, 2].map((i) => <Skeleton key={i} className="h-80 rounded-lg" />)}</div>
     );
@@ -212,15 +218,15 @@ export function Alerts() {
       <header className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-medium">التنبيهات</h1>
-          <p className="text-muted">{rangeLabel(periodRange(period.key))}</p>
+          <p className="text-muted">{onNow ? 'آخر 100 تنبيه، من كل الأيام' : rangeLabel(periodRange(period.key))}</p>
         </div>
-        <Filters period={period.key} rep={rep} reps={accounts.data?.accounts ?? []} onChange={(c) => update({ ...c, chat: null, chatRep: null, msg: null })} />
+        <Filters noPeriod={onNow} period={period.key} rep={rep} reps={accounts.data?.accounts ?? []} onChange={(c) => update({ ...c, chat: null, chatRep: null, msg: null })} />
       </header>
-      {(offline || (error && ready)) && <OfflineNotice />}
-      <PendingNotice key={query} pending={qc?.pending ?? 0} query={query} />
-      <Segmented label="المعروض" value={onVoices ? 'voices' : 'alerts'} onChange={(v) => update({ list: v === 'voices' ? 'voices' : null, show: null, sort: null })} className="mt-4 flex w-fit bg-surface shadow-card"
-        options={[{ value: 'alerts', label: 'محتاج مراجعة', extra: alerts && extra(alerts.length) }, { value: 'voices', label: 'الفويسات', extra: voices && extra(voices.length) }]} />
-      <div inert={loading} className={`mt-4 transition-opacity duration-200 ${loading && ready ? 'opacity-60 delay-200' : ''}`}>{body}</div>
+      {(offline || (error && ready && !onNow)) && <OfflineNotice />}
+      {!onNow && <PendingNotice key={query} pending={qc?.pending ?? 0} query={query} />}
+      <Segmented label="المعروض" value={onVoices ? 'voices' : onNow ? 'now' : 'alerts'} onChange={(v) => update({ list: v === 'alerts' ? null : v, show: null, sort: null })} className="mt-4 flex w-fit bg-surface shadow-card"
+        options={[{ value: 'now', label: 'فورية', extra: unseen > 0 && extra(unseen) }, { value: 'alerts', label: 'محتاج مراجعة', extra: alerts && extra(alerts.length) }, { value: 'voices', label: 'الفويسات', extra: voices && extra(voices.length) }]} />
+      <div inert={loading && !onNow} className={`mt-4 transition-opacity duration-200 ${loading && ready && !onNow ? 'opacity-60 delay-200' : ''}`}>{body}</div>
 
       <AnimatePresence>
         {chat && <Drawer key="chat" title="الشات" onClose={() => update({ chat: null, chatRep: null, msg: null })}><ChatDetail chatId={chat} accountId={chatRep} version={version} focus={msg} /></Drawer>}

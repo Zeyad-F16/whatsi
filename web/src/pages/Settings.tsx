@@ -5,12 +5,13 @@ import { Segmented } from '../components/Motion';
 import { useAuth } from '../lib/auth';
 import { useFilters } from '../lib/filters';
 import { useApi } from '../lib/useApi';
+import { CostTab } from './settings/CostTab';
 import { DataTab } from './settings/DataTab';
 import { PhonesTab } from './settings/PhonesTab';
 import { RepForm, RepsTab, type Account } from './settings/RepsTab';
 import { UserForm, UsersTab, type SystemUser } from './settings/UsersTab';
 
-const TABS = [{ value: 'reps', label: 'السيلز' }, { value: 'users', label: 'المستخدمين' }, { value: 'phones', label: 'الأرقام المستبعدة' }, { value: 'data', label: 'البيانات والاتصال' }] as const;
+const TABS = [{ value: 'reps', label: 'السيلز' }, { value: 'users', label: 'المستخدمين' }, { value: 'phones', label: 'الأرقام المستبعدة' }, { value: 'data', label: 'البيانات والاتصال' }, { value: 'cost', label: 'التكلفة والدقة' }] as const;
 
 export function Settings() {
   const { user } = useAuth();
@@ -38,7 +39,7 @@ export function Settings() {
         {tab === 'reps' ? (reps ? <RepsTab accounts={reps} editing={show} onEdit={edit} /> : wait(accounts, 'السيلز'))
           : tab === 'users' ? (users.data && reps ? <UsersTab users={users.data.users} accounts={reps} onEdit={edit} /> : wait(users.error ? users : accounts, 'المستخدمين'))
             : tab === 'phones' ? (settings.data ? <PhonesTab phones={settings.data.settings.excludedPhones ?? []} onSaved={settings.retry} /> : wait(settings, 'الأرقام المستبعدة'))
-              : <DataTab />}
+              : tab === 'cost' ? <CostTab /> : <DataTab />}
       </motion.div>
       <AnimatePresence>
         {tab === 'reps' && reps && (rep || show === 'new') && <RepForm key={`rep-${show}`} account={rep ?? null} onClose={close} onSaved={() => { accounts.retry(); close(); }} />}

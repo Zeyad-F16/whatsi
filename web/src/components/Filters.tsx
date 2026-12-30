@@ -10,6 +10,8 @@ type Props = {
   onChange: (changes: Record<string, string | null>) => void;
   /** زرار شاشة التقارير بنفس الفترة والسيلز. */
   report?: boolean;
+  /** قوايم مش مربوطة بفترة، زي التنبيهات الفورية. */
+  noPeriod?: boolean;
 };
 const trigger = 'flex h-11 w-full items-center gap-2 rounded-full bg-surface px-4 text-sm font-medium shadow-card transition-colors hover:bg-subtle';
 
@@ -26,15 +28,15 @@ function Select({ label, icon, value, options, onChange }: { label: string; icon
   );
 }
 
-export function Filters({ period, rep, reps, onChange, report }: Props) {
+export function Filters({ period, rep, reps, onChange, report, noPeriod }: Props) {
   const periods = PERIODS.map((p) => ({ value: p.key as string, label: p.label }));
   const pick = (key: string) => onChange({ period: key === 'today' ? null : key });
   return (
     <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
-      <Segmented label="الفترة" value={period} options={periods} onChange={pick} className="hidden bg-surface shadow-card xl:flex" />
+      {!noPeriod && <><Segmented label="الفترة" value={period} options={periods} onChange={pick} className="hidden bg-surface shadow-card xl:flex" />
       <div className="min-w-0 sm:w-48 xl:hidden">
         <Select label="الفترة" icon={<CalendarDays size={17} className="text-muted" aria-hidden="true" />} value={period} onChange={pick} options={periods} />
-      </div>
+      </div></>}
       <div className="min-w-0 sm:w-48">
         <Select label="السيلز" icon={<Users size={17} className="text-muted" aria-hidden="true" />} value={rep} onChange={(value) => onChange({ rep: value || null })}
           options={[{ value: '', label: 'كل السيلز' }, ...reps.map((r) => ({ value: r.id, label: r.name }))]} />

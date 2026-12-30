@@ -9,24 +9,42 @@ import { band, type Qc, type Question } from '../lib/qc';
 import { useApi } from '../lib/useApi';
 import { Avatar, LoadError, Pill } from './Box';
 import { IconButton } from './Button';
+import { ChatSync, type SyncState } from './ChatSync';
+import { DisputeReview } from './DisputeReview';
 import { useFeedback } from './Feedback';
 import { Bar, Steps } from './Meters';
 import { EASE, Num } from './Motion';
 import { VoicePlayer } from './VoicePlayer';
 
-export type Message = { id: string; type: 'text' | 'audio'; sender: string; text: string; transcript: string; durationSec: number; displayTime: string; date: string };
+export type Message = { id: string; type: 'text' | 'audio'; sender: string; text: string; transcript: string; durationSec: number; displayTime: string; date: string; changes: { kind: 'deleted' | 'edited'; newText: string; at: string }[] };
 export type FullChat = {
   chat: {
-    chatId: string; accountName: string; customer: string; customerPhone: string; firstAt: string; lastAt: string;
+    chatId: string; accountId: string; accountName: string; customer: string; customerPhone: string; firstAt: string; lastAt: string;
     counts: { total: number; sales: number; customer: number; voices: number; untranscribed: number };
-    qc: (Qc & { score: number | null; evaluatedAt: string }) | null;
+    qc: (Qc & { score: number | null; evaluatedAt: string; disputed: boolean; disputeNote: string; disputedBy: string }) | null;
+    changes: { deleted: number; edited: number };
+    sync: SyncState;
   };
   messages: Message[];
 };
 export type Target = { key: string; at: number } | null;
 
-export const useChat = (chatId: string, accountId: string | null, version: number) =>
-  useApi<FullChat>(`/full-chat?chatId=${encodeURIComponent(chatId)}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`, version);
+/** أول فتح للشات بيطلب مراجعته مع واتساب، والتحديثات بعد كده من غير طلب جديد.
+    طول ما فيه مراجعة أو إعادة تقييم شغالة بيحدّث كل 5 ثواني، وبيقف بعد 10 دقايق. */
+export function useChat(chatId: string, accountId: string | null, version: number) {
+  const [tick, setTick] = useState(0);
+  const path = `/full-chat?chatId=${encodeURIComponent(chatId)}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`;
+  const result = useApi<FullChat>(path, version + tick, `${path}&sync=0`);
+  const chat = result.data?.chat;
+  const busy = chat?.sync?.status === 'pending' || chat?.sync?.status === 'running' || !!chat?.qc?.disputed;
+  useEffect(() => {
+    if (!busy) return;
+    let left = 120;
+    const timer = window.setInterval(() => { if (left-- <= 0) window.clearInterval(timer); else if (!document.hidden) setTick((n) => n + 1); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [busy, path]);
+  return { ...result, refresh: () => setTick((n) => n + 1) };
+}
 
 const keyOf = (m: Message) => `${m.type}-${m.id}`;
 const plain = (text: string) => text.replace(/[\s«»"'.,،؟?!…]+/g, ' ').trim();
@@ -78,7 +96,7 @@ const ShowInChat = ({ onClick }: { onClick: () => void }) => (
 );
 
 /** تقييم واتسي للشات. onShow بتوديك للرسالة نفسها. */
-export function Evaluation({ data: { chat, messages }, onShow }: { data: FullChat; onShow: (key: string) => void }) {
+export function Evaluation({ data: { chat, messages }, onShow, onChanged }: { data: FullChat; onShow: (key: string) => void; onChanged: () => void }) {
   const { qc, counts } = chat;
   const info = (
     <Part title="بيانات الشات">
@@ -87,6 +105,8 @@ export function Evaluation({ data: { chat, messages }, onShow }: { data: FullCha
         <dt>آخر رسالة</dt><dd>{stamp(chat.lastAt)}</dd>
         <dt>الرسايل</dt><dd>{num(counts.total)}، منهم {num(counts.sales)} من السيلز و{num(counts.customer)} من الطالب</dd>
         {counts.voices > 0 && <><dt>الفويسات</dt><dd>{num(counts.voices)}{counts.untranscribed > 0 && `، منهم ${num(counts.untranscribed)} لسه متفرغوش`}</dd></>}
+        {chat.changes.deleted > 0 && <><dt>رسايل اتمسحت</dt><dd>{num(chat.changes.deleted)}</dd></>}
+        {chat.changes.edited > 0 && <><dt>رسايل اتعدلت</dt><dd>{num(chat.changes.edited)}</dd></>}
         {qc?.evaluatedAt && <><dt>آخر تقييم</dt><dd>{stamp(qc.evaluatedAt)}</dd></>}
         <dt>ID</dt><dd className="min-w-0 break-all"><bdi dir="ltr">{chat.chatId}</bdi></dd>
       </dl>
@@ -95,6 +115,7 @@ export function Evaluation({ data: { chat, messages }, onShow }: { data: FullCha
   if (!qc) return <><p className="text-base font-medium">الشات ده لسه من غير تقييم</p><p className="mt-1 text-muted">التقييم بيظهر بعد ما الكلام يهدى.</p>{info}</>;
 
   const score = qc.evidenceStatus === 'insufficient' ? null : qc.score;
+  const dispute = <DisputeReview key={chat.chatId} chatId={chat.chatId} accountId={chat.accountId} disputed={qc.disputed} note={qc.disputeNote} by={qc.disputedBy} onSent={onChanged} />;
   const pack = PACKAGES[qc.packageDiscussed ?? ''];
   const deal = DEALS.find((d) => d.key === qc.deal?.status);
   const dealText = deal && (qc.deal?.evidence || qc.deal?.reason || qc.deal?.blocker || qc.deal?.history);
@@ -110,6 +131,7 @@ export function Evaluation({ data: { chat, messages }, onShow }: { data: FullCha
         <span className="self-center"><Pill tone={band(score).tone}>{band(score).label}</Pill></span>
       </p>
       {score !== null && <Bar share={score / 100} className="mt-3 h-1.5" />}
+      {qc.disputed && dispute}
       {(qc.brief || qc.summary) && <p className="mt-4">{humanize(qc.brief || qc.summary)}</p>}
 
       <div className="mt-6">
@@ -190,12 +212,13 @@ export function Evaluation({ data: { chat, messages }, onShow }: { data: FullCha
           </ul>
         </Part>
       )}
+      {!qc.disputed && dispute}
       {info}
     </>
   );
 }
 
-export function Thread({ data: { chat, messages }, target }: { data: FullChat; target: Target }) {
+export function Thread({ data: { chat, messages }, target, onChanged }: { data: FullChat; target: Target; onChanged: () => void }) {
   const notes = useMemo(() => {
     const map = new Map<string, string[]>();
     const add = (key: string | null, label: string) => { if (key) map.set(key, [...new Set([...(map.get(key) ?? []), label])]); };
@@ -209,6 +232,8 @@ export function Thread({ data: { chat, messages }, target }: { data: FullChat; t
   }, [target]);
 
   return (
+    <>
+    <ChatSync chatId={chat.chatId} accountId={chat.accountId} sync={chat.sync} onAsked={onChanged} />
     <ol className="space-y-2">
       {messages.map((m, i) => {
         const key = keyOf(m);
@@ -225,11 +250,13 @@ export function Thread({ data: { chat, messages }, target }: { data: FullChat; t
                 <p className={`mt-0.5 text-xs ${sales ? 'text-on-action-muted' : 'text-muted'}`}><span className="sr-only">{sales ? 'السيلز، ' : 'الطالب، '}</span>{clock(m.displayTime)}</p>
               </div>
               {flags && <p className={`mt-1 text-xs font-medium text-danger ${sales ? '' : 'text-end'}`}>{flags.join('، ')}</p>}
+              {m.changes?.map((c, n) => <p key={n} className={`mt-1 text-xs break-words text-muted ${sales ? '' : 'text-end'}`}><span className="font-medium text-danger">{sales ? 'السيلز' : 'الطالب'} {c.kind === 'deleted' ? 'مسح الرسالة دي' : 'عدّل الرسالة دي'}</span> {stamp(c.at)}{c.kind === 'edited' && c.newText && <>، وبقت: «{c.newText}»</>}</p>)}
             </li>
           </Fragment>
         );
       })}
     </ol>
+    </>
   );
 }
 
@@ -245,7 +272,7 @@ export function ChatLoading() {
 
 /** الشات والتقييم تحت بعض، للوحة الجانبية. focus بيفتح على رسالة: مفتاحها، أو «q:» وبعدها جزء من كلامها. */
 export function ChatDetail({ chatId, accountId, version, focus = null }: { chatId: string; accountId: string | null; version: number; focus?: string | null }) {
-  const { data, error, retry } = useChat(chatId, accountId, version);
+  const { data, error, retry, refresh } = useChat(chatId, accountId, version);
   const [target, setTarget] = useState<Target>(null);
   const quote = focus?.startsWith('q:') ? focus.slice(2) : null;
   const question = quote ? data?.chat.qc?.unansweredQuestions?.find((q) => q.question === quote) : undefined;
@@ -255,8 +282,8 @@ export function ChatDetail({ chatId, accountId, version, focus = null }: { chatI
   return (
     <motion.div className="px-6 pb-4" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3, ease: EASE }}>
       <div className="pb-6"><ChatHead chat={data.chat} /></div>
-      <Evaluation data={data} onShow={(key) => setTarget({ key, at: Date.now() })} />
-      <Part title="الشات"><Thread data={data} target={target} /></Part>
+      <Evaluation data={data} onChanged={refresh} onShow={(key) => setTarget({ key, at: Date.now() })} />
+      <Part title="الشات"><Thread data={data} target={target} onChanged={refresh} /></Part>
     </motion.div>
   );
 }

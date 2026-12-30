@@ -37,20 +37,13 @@ app.use((req, res, next) => {
   next();
 });
 
-// خدمة ملفات الواجهة من مجلد public
-const publicDir = path.join(__dirname, 'public');
-if (!fs.existsSync(publicDir)) {
-  fs.mkdirSync(publicDir, { recursive: true });
-}
-app.use(express.static(publicDir));
-
-// الواجهة الجديدة (web/) بعد npm run build:web، شغالة جنب القديمة لحد ما تتنقل كل الشاشات.
+// الواجهة (web/) بعد npm run build:web. ملفات assets اسمها بيتغير مع كل نسخة، فبتتخزن في المتصفح؛ index.html لأ.
 const webDist = path.join(__dirname, 'web', 'dist');
-app.use('/v2', express.static(webDist));
-app.use('/v2', (req, res, next) => {
-  if (req.method !== 'GET' || !fs.existsSync(path.join(webDist, 'index.html'))) return next();
-  res.sendFile(path.join(webDist, 'index.html'));
-});
+app.use('/assets', express.static(path.join(webDist, 'assets'), { immutable: true, maxAge: '1y', fallthrough: false }));
+app.use(express.static(webDist, { setHeaders: res => res.setHeader('Cache-Control', 'no-cache') }));
+// روابط قديمة ممكن تكون محفوظة عند حد
+app.get(/^\/v2(\/.*)?$/, (req, res) => res.redirect(302, `/${req.originalUrl.replace(/^\/v2\/*/, '')}`));
+app.get('/manager-report.html', (req, res) => res.redirect(302, '/reports'));
 
 // ===== AUTHENTICATION MIDDLEWARES =====
 
@@ -721,7 +714,7 @@ app.get('/api/capture-status', authenticateRequest, async (req, res) => {
 });
 
 // تكلفة Gemini (مسجلة لكل طلب) مقسمة حسب نوع الشغل والموديل
-app.get('/api/gemini-cost', authenticateRequest, requireBoardMember, async (req, res) => {
+app.get('/api/cost', authenticateRequest, requireBoardMember, async (req, res) => {
   try {
     res.json({ success: true, ...(await db.getGeminiCostSummary(Number(req.query.days) || 30)) });
   } catch (err) {
@@ -950,13 +943,17 @@ function scheduleDailyBriefsRunner() {
   }
 }
 
-// Fallback للصفحة الرئيسية
+app.use('/api', (req, res) => res.status(404).json({ success: false, error: 'الطلب ده مش موجود.' }));
+
+// كل شاشات الواجهة بتتفتح من نفس الصفحة
 app.use((req, res) => {
-  const indexHtml = path.join(publicDir, 'index.html');
+  const indexHtml = path.join(webDist, 'index.html');
   if (fs.existsSync(indexHtml)) {
+    res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(indexHtml);
   } else {
-    res.send('Whatsi Z-ray Web Dashboard is initializing...');
+    console.error('[Dashboard] web/dist مش موجود. شغّل: npm run build:web');
+    res.status(503).send('الواجهة لسه متجهزتش على السيرفر. بلّغ المسؤول التقني.');
   }
 });
 
