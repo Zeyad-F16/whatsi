@@ -54,7 +54,7 @@ ipcMain.handle = (channel, listener) => rawIpcHandle(channel, (event, ...args) =
 });
 
 // صلاحيات واتساب: الإشعارات والميكروفون والنسخ بس، ولصفحات واتساب بس. (مفيش فتح برامج خارجية ولا موقع ولا كاميرا)
-const ALLOWED_PERMISSIONS = new Set(['notifications', 'media', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen']);
+const ALLOWED_PERMISSIONS = new Set(['notifications', 'media', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen', 'persistent-storage']);
 function permissionAllowed(webContents, permission, requestingOrigin, details) {
   const origin = requestingOrigin || details?.requestingUrl || webContents?.getURL() || '';
   if (!ALLOWED_PERMISSIONS.has(permission) || !isWhatsAppUrl(origin)) return false;
