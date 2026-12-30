@@ -109,6 +109,8 @@ function renderUserProfileHeader() {
   settingsButtons.forEach(btn => {
     btn.style.display = currentUser.isBoardMember ? '' : 'none';
   });
+  const adminLabel = document.getElementById('nav-admin-label');
+  if (adminLabel) adminLabel.style.display = currentUser.isBoardMember ? '' : 'none';
 }
 
 window.togglePasswordVisibility = function(fieldId) {
@@ -227,7 +229,7 @@ window.closeUsersModal = function() {
 async function loadUsersList() {
   const tbody = document.getElementById('users-table-body');
   if (!tbody) return;
-  tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding: 20px; color:#8696a0;">جاري تحميل المستخدمين...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding: 20px; color:var(--text-2);">جاري تحميل المستخدمين...</td></tr>';
 
   try {
     const res = await fetch('/api/users');
@@ -236,10 +238,10 @@ async function loadUsersList() {
       systemUsersList = data.users;
       renderUsersTable(data.users);
     } else {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 20px; color:#ff6b6b;">خطأ: ${data.error || 'تعذر جلب المستخدمين'}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 20px; color:var(--bad);">خطأ: ${data.error || 'تعذر جلب المستخدمين'}</td></tr>`;
     }
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 20px; color:#ff6b6b;">خطأ في الاتصال: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 20px; color:var(--bad);">خطأ في الاتصال: ${err.message}</td></tr>`;
   }
 }
 
@@ -247,7 +249,7 @@ function renderUsersTable(usersList) {
   const tbody = document.getElementById('users-table-body');
   if (!tbody) return;
   if (!usersList.length) {
-    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding: 20px; color:#8696a0;">لا يوجد مستخدمين مسجلين بعد.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding: 20px; color:var(--text-2);">لا يوجد مستخدمين مسجلين بعد.</td></tr>';
     return;
   }
 
@@ -257,34 +259,34 @@ function renderUsersTable(usersList) {
 
     let scopeLabel = '—';
     if (isBoard) {
-      scopeLabel = '<span style="color:#00d26a; font-weight:600;">كامل الحسابات والتقارير (مجلس إدارة)</span>';
+      scopeLabel = '<span style="color:var(--good); font-weight:600;">كامل الحسابات والتقارير (مجلس إدارة)</span>';
     } else if (u.allAccounts) {
-      scopeLabel = '<span style="color:#53bdeb;">جميع الحسابات</span>';
+      scopeLabel = '<span style="color:var(--info);">جميع الحسابات</span>';
     } else if (Array.isArray(u.allowedAccounts) && u.allowedAccounts.length > 0) {
       const names = u.allowedAccounts.map(accId => {
         const found = allSystemAccounts.find(a => a.id === accId || a.name === accId);
         return found ? found.name : accId;
       });
-      scopeLabel = `<span style="font-size:0.8rem; color:#d1d7db;">${escapeHtml(names.join('، '))}</span>`;
+      scopeLabel = `<span style="font-size:0.8rem; color:var(--text-2);">${escapeHtml(names.join('، '))}</span>`;
     } else {
-      scopeLabel = '<span style="color:#ff6b6b; font-size:0.8rem;">لا يوجد حسابات محددة</span>';
+      scopeLabel = '<span style="color:var(--bad); font-size:0.8rem;">لا يوجد حسابات محددة</span>';
     }
 
     const isCurrent = currentUser && currentUser.id === u.id;
     const actionsHtml = `
       <button class="table-btn" onclick="openEditUserModal('${u.id}')">✏️ تعديل</button>
-      ${!isCurrent ? `<button class="table-btn delete-btn" onclick="deleteUserItem('${u.id}', '${escapeAttr(u.username)}')">🗑️ حذف</button>` : '<span style="font-size:0.75rem; color:#8696a0; margin-right:6px;">(حسابك الحالي)</span>'}
+      ${!isCurrent ? `<button class="table-btn delete-btn" onclick="deleteUserItem('${u.id}', '${escapeAttr(u.username)}')">🗑️ حذف</button>` : '<span style="font-size:0.75rem; color:var(--text-2); margin-right:6px;">(حسابك الحالي)</span>'}
     `;
 
     return `
       <tr>
         <td>
-          <div style="font-weight:700; color:#e9edef;">${escapeHtml(u.name || u.username)}</div>
-          <div style="font-size:0.76rem; color:#8696a0;">@${escapeHtml(u.username)}</div>
+          <div style="font-weight:700; color:var(--text);">${escapeHtml(u.name || u.username)}</div>
+          <div style="font-size:0.76rem; color:var(--text-2);">@${escapeHtml(u.username)}</div>
         </td>
         <td>${roleBadge}</td>
         <td>${scopeLabel}</td>
-        <td style="font-size:0.78rem; color:#8696a0;">${escapeHtml((u.createdAt || '').slice(0, 10))}</td>
+        <td style="font-size:0.78rem; color:var(--text-2);">${escapeHtml((u.createdAt || '').slice(0, 10))}</td>
         <td>${actionsHtml}</td>
       </tr>
     `;
@@ -366,7 +368,7 @@ function renderAccountsChecklist(selectedIds = []) {
   if (!container) return;
 
   if (!allSystemAccounts.length) {
-    container.innerHTML = '<div style="color:#8696a0; font-size:0.8rem; padding:8px;">لا توجد خطوط مبيعات مسجلة في النظام.</div>';
+    container.innerHTML = '<div style="color:var(--text-2); font-size:0.8rem; padding:8px;">لا توجد خطوط مبيعات مسجلة في النظام.</div>';
     return;
   }
 
@@ -502,6 +504,8 @@ async function init() {
   startPeriodicSync();
   startCaptureStatus();
   loadAlerts();
+  // المدير يفتح يلاقي التقرير جاهز من غير ما يدوس حاجة
+  setPeriodAndGenerate(currentPeriod);
 }
 
 // ===== Accounts Management =====
@@ -526,7 +530,7 @@ async function loadAccounts() {
 function populateAccountDropdowns() {
   if (reportAccountSelect) {
     const prevVal = reportAccountSelect.value;
-    reportAccountSelect.innerHTML = '<option value="">كل الحسابات</option>';
+    reportAccountSelect.innerHTML = '<option value="">كل الفريق</option>';
     for (const acc of accounts) {
       const opt = document.createElement('option');
       opt.value = acc.id;
@@ -568,8 +572,8 @@ window.refreshLiveData = async function() {
       const periodWord = { today: 'اليوم', yesterday: 'أمس', last48h: 'أمس واليوم', last7days: 'آخر 7 أيام', thisMonth: 'الشهر ده' }[currentPeriod] || 'اليوم';
       const leadLabel = elLeads && elLeads.parentElement.querySelector('.web-kpi-label');
       const followLabel = elFollow && elFollow.parentElement.querySelector('.web-kpi-label');
-      if (leadLabel) { leadLabel.textContent = `🎯 ليدات جديدة ${periodWord}`; leadLabel.title = 'طلاب أول تواصل معاهم على الإطلاق كان في الفترة دي (سواء الطالب بعت أو السيلز بدأ)'; }
-      if (followLabel) { followLabel.textContent = `🔄 متابعات (فولو أب) ${periodWord}`; followLabel.title = 'طلاب كان ليهم شات قبل كده واتكلموا تاني في الفترة دي (من أي ناحية)'; }
+      if (leadLabel) { leadLabel.textContent = 'ليدات جديدة'; leadLabel.title = 'طلاب أول تواصل معاهم على الإطلاق كان في الفترة دي (سواء الطالب بعت أو السيلز بدأ)'; }
+      if (followLabel) { followLabel.textContent = 'متابعات'; followLabel.title = 'طلاب كان ليهم شات قبل كده واتكلموا تاني في الفترة دي (من أي ناحية)'; }
     }
   } catch (err) {
     console.error('Failed to refresh stats:', err);
@@ -688,12 +692,13 @@ function displayReport(result) {
 
   const tabs = [
     { key: 'overview', label: '📊 الملخص' },
-    { key: 'notes', label: `📝 رأي المدقق${(result.textAbuse || []).length ? ` <b class="rtab-alert">🚨 ${(result.textAbuse || []).length}</b>` : ''}` },
+    { key: 'conduct', label: `📝 رأي المدقق${(result.textAbuse || []).length ? ` <b class="rtab-alert">🚨 ${(result.textAbuse || []).length}</b>` : ''}` },
     { key: 'speed', label: '⏱️ سرعة الرد' },
     { key: 'hours', label: '🕘 المواعيد' },
     { key: 'audio', label: `🎤 الفويسات${audio.length ? ` (${audio.length})` : ''}${abusive ? ` <b class="rtab-alert">🚨 ${abusive}</b>` : ''}` },
     { key: 'questions', label: '❓ أسئلة بلا إجابة' },
-    { key: 'history', label: '📈 تطور التقييم' }
+    { key: 'history', label: '📈 تطور التقييم' },
+    { key: 'lookup', label: '🔎 بحث عن طالب' }
   ];
   const shell = document.createElement('div');
   shell.className = 'rtabs';
@@ -701,10 +706,11 @@ function displayReport(result) {
     ${tabs.map((t, i) => `<div class="rtab-panel" data-panel="${t.key}"${i ? ' hidden' : ''}></div>`).join('')}`;
   reportText.appendChild(shell);
   const panel = key => shell.querySelector(`[data-panel="${key}"]`);
-  shell.querySelectorAll('.rtab').forEach(btn => btn.addEventListener('click', () => {
-    shell.querySelectorAll('.rtab').forEach(x => x.classList.toggle('active', x === btn));
-    shell.querySelectorAll('.rtab-panel').forEach(p => { p.hidden = p.dataset.panel !== btn.dataset.tab; });
-  }));
+  // التنقل بقى من القايمة الجانبية: نعرض الصفحة المختارة حاليًا
+  showPagePanel(currentPage);
+  const textAbuseCount = (result.textAbuse || []).length;
+  setNavBadge('conduct', textAbuseCount, 'bad');
+  setNavBadge('audio', abusive, 'bad');
 
   // الملخص: أرقام قابلة للضغط + بطاقة لكل سيلز + الشاتات
   const qcHost = document.createElement('div');
@@ -714,18 +720,18 @@ function displayReport(result) {
   loadQcBoard(qcHost, days, accountId);
 
   // البحث عن شات طالب برقمه (أول حاجة في رأي المدقق)
-  panel('notes').appendChild(renderChatLookup());
+  panel('lookup').appendChild(renderChatLookup());
   // رأي المدقق (ملخص Gemini المختصر)
   const textAbuse = Array.isArray(result.textAbuse) ? result.textAbuse : [];
-  if (textAbuse.length) panel('notes').appendChild(renderTextAbuse(textAbuse));
+  if (textAbuse.length) panel('conduct').appendChild(renderTextAbuse(textAbuse));
   const conductHost = document.createElement('div');
-  panel('notes').appendChild(conductHost);
-  loadConductAlerts(conductHost, days, accountId, shell.querySelector('.rtab[data-tab="notes"]'));
+  panel('conduct').appendChild(conductHost);
+  loadConductAlerts(conductHost, days, accountId, 'conduct');
   // رأي المدقق نفسه: مبني من تقييم كل شات (دقيق ومختصر) بدل نص Gemini الطويل
   const auditorHost = document.createElement('div');
   auditorHost.className = 'aud';
   auditorHost.innerHTML = '<p class="qcx-loading">جاري تجهيز رأي المدقق...</p>';
-  panel('notes').appendChild(auditorHost);
+  panel('conduct').appendChild(auditorHost);
   loadAuditorView(auditorHost, days, accountId, stats.responseMetrics || {});
 
   // سرعة الرد وحجم العينة
@@ -773,7 +779,7 @@ function renderChatLookup() {
       <div><h3>🔎 شات طالب كامل</h3><small>ابحث برقم الطالب أو اسمه أو الـ ID بتاع الواتساب، وهيظهر لك الشات كله من أوله بالفويسات متفرغة وتقييم الشات.</small></div>
       <form class="clk-form">
         <input type="search" class="clk-input" placeholder="رقم، اسم، أو ID الواتساب" autocomplete="off">
-        <button type="submit" class="action-btn">عرض الشات</button>
+        <button type="submit" class="btn btn-primary">عرض الشات</button>
       </form>
     </div>
     <div class="clk-body"></div>`;
@@ -975,7 +981,7 @@ async function loadConductAlerts(host, days, accountId, tabButton) {
     if (!items.length) return;
     items.sort((a, b) => SEVERITY_ORDER[a.flag.severity] - SEVERITY_ORDER[b.flag.severity]);
     const serious = items.filter(i => i.flag.severity !== 'low').length;
-    if (tabButton && serious) tabButton.insertAdjacentHTML('beforeend', ` <b class="rtab-alert rtab-alert--warn">⚠️ ${serious}</b>`);
+    if (tabButton && serious) setNavBadge(tabButton, serious + (Number(document.querySelector('.nav-item[data-page="conduct"] .nav-badge')?.dataset.count) || 0), 'bad');
     host.innerHTML = `<section class="conduct-box" dir="rtl">
       <h4>⚠️ سلوك محتاج انتباهك (${items.length}) <small>— هزار زيادة، كلام شخصي، فلوس من برة الشركة، أو أي حاجة غريبة</small></h4>
       <ul>${items.map(({ chat, flag }) => `<li class="conduct-${flag.severity}">
@@ -1175,7 +1181,7 @@ function renderDealsPanel(chats) {
     </div>
     ${groups[0].items.length ? `<p class="deal-value-line">💰 قيمة الديلز شبه المقفولة: <b>${committedValue.toLocaleString('en-US')} جنيه</b>
       — الانطلاق ${pkgCount('launch')} · التميز ${pkgCount('excellence')} · المتكاملة ${pkgCount('integrated')}</p>` : ''}
-    ${groups.filter(g => g.items.length).map((g, i) => `<details class="deal-group deal-group--${g.cls}" data-group="${g.key}" ${i === 0 ? 'open' : ''}>
+    ${groups.filter(g => g.items.length).map((g, i) => `<details class="deal-group deal-group--${g.cls}" data-group="${g.key}" >
       <summary>${g.icon} ${g.title} <b>(${g.items.length})</b></summary>
       ${g.items.map(renderDealRow).join('')}
     </details>`).join('')}
@@ -1231,7 +1237,7 @@ function renderQcBoard(chats, pending, days) {
     </article>`;
   }).join('');
 
-  return `${pendingNote}${kpis}${renderDealsPanel(chats)}<div class="qcx-cards">${cards}</div><div class="qcx-chatlist" hidden></div>`;
+  return `${pendingNote}${kpis}<h3 class="section-title">أداء كل سيلز</h3><div class="qcx-cards">${cards}</div><div class="qcx-chatlist" hidden></div>${renderDealsPanel(chats)}`;
 }
 
 function renderChatCard(c) {
@@ -1375,7 +1381,7 @@ window.loadUnansweredQuestions = async function loadUnansweredQuestions() {
       <td class="score-improvement"><strong>${escapeHtml(q.question)}</strong>${q.playbookAnswer ? `<br><small>إجابة الـ Playbook: ${escapeHtml(q.playbookAnswer)}</small>` : ''}</td>
       <td>${escapeHtml(UNANSWERED_STATUS[q.status] || q.status)}</td>
       <td class="score-improvement">${escapeHtml(q.salesReply || '—')}</td>
-      <td>${q.inPlaybook ? 'موجودة' : '<strong style="color:#f15c6d">مش موجودة</strong>'}</td>
+      <td>${q.inPlaybook ? 'موجودة' : '<strong style="color:var(--bad)">مش موجودة</strong>'}</td>
     </tr>`).join('');
   } catch (err) {
     body.innerHTML = `<tr><td colspan="7" class="scores-empty">تعذر تحميل الأسئلة: ${escapeHtml(err.message)}</td></tr>`;
@@ -1919,7 +1925,7 @@ async function connectSSE() {
   sseConnection = new EventSource(`/api/live-stream?ticket=${encodeURIComponent(ticket)}`);
 
   sseConnection.onopen = () => {
-    if (statusLabel) statusLabel.textContent = 'مزامنة لحظية متصلة (Live Sync)';
+    if (statusLabel) statusLabel.textContent = 'متصل';
     if (sseWasConnected) {
       console.log('[SSE] Reconnected – resyncing stats...');
       refreshLiveData();
@@ -1942,7 +1948,7 @@ async function connectSSE() {
   };
 
   sseConnection.onerror = () => {
-    if (statusLabel) statusLabel.textContent = 'إعادة الاتصال بالبث...';
+    if (statusLabel) statusLabel.textContent = 'بيعيد الاتصال...';
     // التذكرة بتتستخدم مرة واحدة، فلازم نطلب واحدة جديدة بدل إعادة الاتصال التلقائية
     const current = sseConnection;
     current.close();
@@ -2364,3 +2370,80 @@ function watchChatSync(body, chatId, accountId, token) {
   };
   setTimeout(tick, 4000);
 }
+
+
+// ─── الوضع النهاري/الليلي + القوايم الصغيرة في الهيدر ───────────────────────────
+function applyThemeIcon() {
+  const btn = document.getElementById('theme-toggle');
+  if (btn) btn.textContent = document.documentElement.dataset.theme === 'dark' ? '☀️' : '🌙';
+}
+window.toggleTheme = function toggleTheme() {
+  const dark = document.documentElement.dataset.theme !== 'dark';
+  if (dark) document.documentElement.dataset.theme = 'dark';
+  else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem('whatsi_theme', dark ? 'dark' : 'light'); } catch (_) {}
+  applyThemeIcon();
+};
+applyThemeIcon();
+function toggleMenu(id, ev) {
+  if (ev) ev.stopPropagation();
+  const menu = document.getElementById(id);
+  if (!menu) return;
+  const open = menu.classList.contains('hidden');
+  document.querySelectorAll('.user-menu, .tools-menu').forEach(m => m.classList.add('hidden'));
+  if (open) menu.classList.remove('hidden');
+}
+window.toggleUserMenu = ev => toggleMenu('user-menu', ev);
+window.toggleToolsMenu = ev => toggleMenu('tools-menu', ev);
+document.addEventListener('click', ev => {
+  if (!ev.target.closest || (!ev.target.closest('.user-menu-wrap') && !ev.target.closest('.tools-wrap'))) {
+    document.querySelectorAll('.user-menu, .tools-menu').forEach(m => m.classList.add('hidden'));
+  } else if (ev.target.closest('.tools-menu button, .user-menu button')) {
+    document.querySelectorAll('.user-menu, .tools-menu').forEach(m => m.classList.add('hidden'));
+  }
+});
+
+
+// ─── التنقل بين الصفحات (القايمة الجانبية) ───────────────────────────────────
+const PAGE_META = {
+  overview:  ['نظرة عامة', 'أهم الأرقام وأداء كل سيلز في الفترة المختارة'],
+  conduct:   ['السلوك والمخالفات', 'الألفاظ والسلوك الغلط، رأي المدقق في كل سيلز'],
+  speed:     ['سرعة الرد', 'السيلز بيرد في قد إيه، ومين لسه مستني رد'],
+  hours:     ['الحضور والمواعيد', 'أول وآخر رسالة لكل سيلز مقارنة بمواعيد شغله'],
+  audio:     ['الفويسات', 'كل الفويسات متفرغة، والمسيء منها الأول'],
+  questions: ['أسئلة بلا إجابة', 'أسئلة الطلاب اللي السيلز مجاوبش عليها صح'],
+  history:   ['تطور التقييم', 'تقييم كل سيلز يوم بيوم خلال الشهر'],
+  lookup:    ['بحث عن طالب', 'اكتب رقم الطالب أو اسمه وشوف الشات كامل وتقييمه'],
+};
+let currentPage = (() => { try { const p = localStorage.getItem('whatsi_page'); return PAGE_META[p] ? p : 'overview'; } catch (_) { return 'overview'; } })();
+function showPagePanel(page) {
+  document.querySelectorAll('.rtabs .rtab-panel').forEach(p => { p.hidden = p.dataset.panel !== page; });
+}
+function setNavBadge(page, count, tone) {
+  const badge = document.querySelector(`.nav-item[data-page="${page}"] .nav-badge`);
+  if (!badge) return;
+  badge.dataset.count = count || 0;
+  badge.textContent = count > 99 ? '99+' : String(count || '');
+  badge.className = `nav-badge${tone ? ` nav-badge--${tone}` : ''}`;
+  badge.hidden = !count;
+}
+window.goPage = function goPage(page) {
+  if (!PAGE_META[page]) page = 'overview';
+  currentPage = page;
+  try { localStorage.setItem('whatsi_page', page); } catch (_) {}
+  document.querySelectorAll('.nav-item[data-page]').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+  const body = document.getElementById('app-body');
+  if (body) body.dataset.page = page;
+  const [title, desc] = PAGE_META[page];
+  const t = document.getElementById('page-title'); if (t) t.textContent = title;
+  const d = document.getElementById('page-desc'); if (d) d.textContent = desc;
+  showPagePanel(page);
+  const main = document.getElementById('page-main'); if (main) main.scrollTop = 0;
+  window.scrollTo(0, 0);
+  toggleSidenav(false);
+  if (page === 'lookup') setTimeout(() => document.querySelector('.clk-input')?.focus(), 50);
+};
+window.toggleSidenav = function toggleSidenav(open) {
+  document.body.classList.toggle('sidenav-open', !!open);
+};
+goPage(currentPage);
