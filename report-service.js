@@ -1663,11 +1663,12 @@ const PERIOD_LABELS = { today: 'اليوم', yesterday: 'أمس', last48h: 'أم
 const WEEKDAY_NAMES = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 const ATTENDANCE_GRACE_MIN = 15;
 
+const cairoPartsFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short'
+});
 function cairoParts(ts) {
   const d = new Date(ts);
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short'
-  }).formatToParts(d).map(p => [p.type, p.value]));
+  const parts = Object.fromEntries(cairoPartsFormatter.formatToParts(d).map(p => [p.type, p.value]));
   const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(parts.weekday);
   return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute), weekday };
 }

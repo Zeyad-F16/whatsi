@@ -10,6 +10,7 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const zlib = require('zlib');
 
 // تحميل متغيرات البيئة من .env
 require('dotenv').config({ path: path.join(__dirname, '.env') });
@@ -94,7 +95,22 @@ function requireBoardMember(req, res, next) {
 // لو اسم سيلز اتغير، بيظهر بالاسم الجديد في كل الشاشات حتى على الشاتات القديمة.
 app.use('/api', (req, res, next) => {
   const send = res.json.bind(res);
-  res.json = body => send(reportService.withCurrentNames(body));
+  res.json = body => {
+    const named = reportService.withCurrentNames(body);
+    if (!req.acceptsEncodings('gzip')) return send(named);
+    // ردود الشهر بتوصل لـ 6 ميجا، والضغط بيقللها 5 مرات. مهم للموبايل.
+    const text = JSON.stringify(named);
+    if (text === undefined || text.length < 2048) return send(named);
+    zlib.gzip(text, { level: 5 }, (err, packed) => {
+      if (res.destroyed || res.headersSent) return;
+      if (err) return send(named);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.vary('Accept-Encoding');
+      res.end(packed);
+    });
+    return res;
+  };
   next();
 });
 

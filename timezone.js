@@ -10,11 +10,12 @@ const cairoDateTimePartsFormatter = new Intl.DateTimeFormat('en-GB', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
 });
 
+// المنسّق بيتعمل مرة واحدة: إنشاؤه لكل رسالة كان بياخد أغلب وقت التقرير.
+const cairoTimeFormatter = new Intl.DateTimeFormat('ar-EG', { timeZone: EGYPT_TIME_ZONE, hour: '2-digit', minute: '2-digit' });
+const cairoWeekdayFormatter = new Intl.DateTimeFormat('en-US', { timeZone: EGYPT_TIME_ZONE, weekday: 'short' });
+
 function formatCairoTime(date = new Date()) {
-  return new Intl.DateTimeFormat('ar-EG', {
-    timeZone: EGYPT_TIME_ZONE,
-    hour: '2-digit', minute: '2-digit'
-  }).format(date);
+  return cairoTimeFormatter.format(date);
 }
 
 function formatCairoDateTime(date = new Date()) {
@@ -29,7 +30,19 @@ function getCairoDateString(date = new Date()) {
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
+const midnightCache = new Map();
 function cairoMidnightUtc(year, month, day) {
+  const key = `${year}-${month}-${day}`;
+  let time = midnightCache.get(key);
+  if (time === undefined) {
+    time = findCairoMidnight(year, month, day).getTime();
+    if (midnightCache.size > 5000) midnightCache.clear();
+    midnightCache.set(key, time);
+  }
+  return new Date(time);
+}
+
+function findCairoMidnight(year, month, day) {
   const targetLocalAsUtc = Date.UTC(year, month - 1, day);
   const targetDate = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   const offsets = new Set();
@@ -68,10 +81,7 @@ function getCairoDateRange(date) {
 }
 
 function getCairoDayOfWeek(date) {
-  const dayName = new Intl.DateTimeFormat('en-US', {
-    timeZone: EGYPT_TIME_ZONE,
-    weekday: 'short'
-  }).format(date);
+  const dayName = cairoWeekdayFormatter.format(date);
   return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(dayName);
 }
 
