@@ -113,6 +113,16 @@ async function initialize() {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     )
   `);
+  // الفويس اللي فشل تفريغه بيحتفظ ببيانات التحميل عشان المدير يقدر يعيده من الموقع
+  await p.$executeRaw(Prisma.sql`ALTER TABLE audio_job_outbox ADD COLUMN IF NOT EXISTS failed_payload JSONB`);
+  // كل 5 دقايق كان فيها البرنامج شغال وواتساب متصل لكل حساب (عشان الغياب ميتحسبش لو البرنامج كان مقفول)
+  await p.$executeRaw(Prisma.sql`
+    CREATE TABLE IF NOT EXISTS account_uptime (
+      account_id TEXT NOT NULL,
+      bucket_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (account_id, bucket_at)
+    )
+  `);
   await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_customer_profiles_phone ON customer_profiles (customer_phone)`);
   await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_customer_profiles_updated_at ON customer_profiles (updated_at)`);
   // أعمدة تقييم QC لكل شات (نظام المنحة الممولة بالكامل)
@@ -126,6 +136,75 @@ async function initialize() {
       ADD COLUMN IF NOT EXISTS playbook_version VARCHAR(40)
   `);
   await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_customer_profiles_qc ON customer_profiles (qc_evaluated_at DESC)`);
+  // تقييم كل شات لكل سيلز لوحده: الطالب اللي كلم اتنين سيلز ليه تقييم منفصل مع كل واحد
+  await p.$executeRaw(Prisma.sql`
+    CREATE TABLE IF NOT EXISTS chat_qc (
+      account_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      account_name TEXT,
+      qc_score INT,
+      qc_payload JSONB,
+      qc_evaluated_at TIMESTAMPTZ,
+      qc_source_at TIMESTAMPTZ,
+      playbook_version VARCHAR(40),
+      PRIMARY KEY (account_id, chat_id)
+    )
+  `);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_chat_qc_evaluated ON chat_qc (qc_evaluated_at DESC)`);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_chat_qc_chat ON chat_qc (chat_id)`);
+  // "التقييم ده غلط": التقييم بيطلع من المتوسط لحد ما يتقيّم تاني بملاحظة المدير
+  await p.$executeRaw(Prisma.sql`ALTER TABLE chat_qc ADD COLUMN IF NOT EXISTS disputed_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS dispute_note TEXT, ADD COLUMN IF NOT EXISTS disputed_by TEXT`);
+  await p.$executeRaw(Prisma.sql`
+    CREATE TABLE IF NOT EXISTS qc_feedback (
+      id BIGSERIAL PRIMARY KEY,
+      account_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+      user_name TEXT, note TEXT,
+      old_score INT, new_score INT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), resolved_at TIMESTAMPTZ
+    )
+  `);
+  // الرسايل اللي اتمسحت أو اتعدلت بعد ما اتبعتت (النص الأصلي بيفضل متسجل في messages)
+  await p.$executeRaw(Prisma.sql`
+    CREATE TABLE IF NOT EXISTS message_changes (
+      id BIGSERIAL PRIMARY KEY,
+      account_id TEXT NOT NULL, chat_id TEXT, message_id TEXT NOT NULL,
+      kind TEXT NOT NULL, sender TEXT,
+      old_text TEXT, new_text TEXT,
+      changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_message_changes_chat ON message_changes (chat_id, changed_at)`);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_message_changes_msg ON message_changes (account_id, message_id)`);
+  // تنبيهات المدير الفورية (بتتبعت مرة واحدة بفضل dedupe_key)
+  await p.$executeRaw(Prisma.sql`
+    CREATE TABLE IF NOT EXISTS manager_alerts (
+      id BIGSERIAL PRIMARY KEY,
+      kind TEXT NOT NULL, account_id TEXT, account_name TEXT, chat_id TEXT,
+      dedupe_key TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL, detail TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), sent_at TIMESTAMPTZ
+    )
+  `);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_manager_alerts_created ON manager_alerts (created_at DESC)`);
+  // طلبات سحب شات كامل من واتساب (الموقع بيطلب، والبرنامج اللي فاتح الواتساب بينفذ)
+  await p.$executeRaw(Prisma.sql`
+    CREATE TABLE IF NOT EXISTS chat_sync_requests (
+      id BIGSERIAL PRIMARY KEY,
+      account_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      result JSONB, requested_by TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), started_at TIMESTAMPTZ, done_at TIMESTAMPTZ
+    )
+  `);
+  await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_chat_sync_chat ON chat_sync_requests (account_id, chat_id, created_at DESC)`);
+  // أول مرة: ننقل التقييمات القديمة (كانت متسجلة على آخر سيلز رد)
+  await p.$executeRaw(Prisma.sql`
+    INSERT INTO chat_qc (account_id, chat_id, account_name, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version)
+    SELECT account_id, chat_id, last_account_name, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version
+    FROM customer_profiles
+    WHERE qc_payload IS NOT NULL AND account_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chat_qc LIMIT 1)
+    ON CONFLICT DO NOTHING
+  `);
   await p.$executeRaw(Prisma.sql`CREATE INDEX IF NOT EXISTS idx_audio_timestamp ON audio_messages (timestamp)`);
 
   // Indexes لتسريع استعلامات حساب الـ unread_count الفعلي
@@ -245,6 +324,24 @@ async function recordGeminiUsage(usage) {
       errorCode: usage.errorCode || null
     }
   });
+}
+
+// ملخص تكلفة Gemini: لكل يوم، ولكل نوع شغل (تقييم شات / تفريغ فويس / ...) ولكل موديل
+async function getGeminiCostSummary(days = 30) {
+  const since = new Date(Date.now() - Math.max(1, Math.min(365, days)) * 86400000);
+  const p = getPrisma();
+  const [byType, byDay, byModel] = await Promise.all([
+    p.$queryRaw(Prisma.sql`SELECT call_type, COUNT(*)::int AS calls, COUNT(*) FILTER (WHERE status <> 'success')::int AS failed,
+      COALESCE(SUM(estimated_cost_usd), 0)::float AS cost, COALESCE(SUM(input_tokens), 0)::bigint AS input, COALESCE(SUM(output_tokens), 0)::bigint AS output
+      FROM gemini_usage WHERE occurred_at >= ${since} GROUP BY call_type ORDER BY cost DESC`),
+    p.$queryRaw(Prisma.sql`SELECT to_char(occurred_at AT TIME ZONE 'Africa/Cairo', 'YYYY-MM-DD') AS day, COUNT(*)::int AS calls, COALESCE(SUM(estimated_cost_usd), 0)::float AS cost
+      FROM gemini_usage WHERE occurred_at >= ${since} GROUP BY 1 ORDER BY 1 DESC`),
+    p.$queryRaw(Prisma.sql`SELECT model, COUNT(*)::int AS calls, COALESCE(SUM(estimated_cost_usd), 0)::float AS cost
+      FROM gemini_usage WHERE occurred_at >= ${since} GROUP BY model ORDER BY cost DESC`)
+  ]);
+  const fix = rows => rows.map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === 'bigint' ? Number(v) : v])));
+  const t = fix(byType);
+  return { days, totalCost: t.reduce((s, r) => s + (r.cost || 0), 0), totalCalls: t.reduce((s, r) => s + r.calls, 0), byType: t, byDay: fix(byDay), byModel: fix(byModel) };
 }
 
 async function close() {
@@ -669,13 +766,49 @@ async function markAudioJobForRetry(audioId, maxRounds = null, reason = '') {
 async function markAudioJobFailed(audioId, reason = '') {
   await getPrisma().$transaction([
     getPrisma().$executeRaw(Prisma.sql`
-      UPDATE audio_job_outbox SET payload = '{}'::jsonb, published_at = NOW() WHERE audio_id = ${BigInt(audioId)}
+      UPDATE audio_job_outbox
+      SET failed_payload = CASE WHEN payload <> '{}'::jsonb THEN payload - 'retryRound' - 'manualRetry' ELSE failed_payload END,
+          payload = '{}'::jsonb, published_at = NOW()
+      WHERE audio_id = ${BigInt(audioId)}
     `),
     getPrisma().$executeRaw(Prisma.sql`
       UPDATE audio_messages SET tone_analysis = ${'تعذر التفريغ: ' + String(reason || 'سبب غير معروف').slice(0, 200)}
       WHERE id = ${BigInt(audioId)} AND transcript IS NULL
     `)
   ]);
+}
+
+/**
+ * إعادة تفريغ فويسات فشلت (من زرار في الموقع). audioIds = فويسات معينة، أو null = كل اللي فشل في آخر sinceDays يوم.
+ * برنامج واتساب (Electron) بيلقطها من الطابور في خلال دقيقة.
+ */
+async function retryFailedAudio({ audioIds = null, sinceDays = 30, accountIds = null } = {}) {
+  const idFilter = Array.isArray(audioIds) && audioIds.length
+    ? Prisma.sql`AND a.id IN (${Prisma.join(audioIds.map(id => BigInt(id)))})`
+    : Prisma.sql`AND a.timestamp >= NOW() - (${Number(sinceDays) || 30} * INTERVAL '1 day')`;
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND a.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  return await getPrisma().$transaction(async tx => {
+    const rows = await tx.$queryRaw(Prisma.sql`
+      UPDATE audio_job_outbox o SET
+        payload = COALESCE(o.failed_payload, jsonb_build_object(
+          'audioId', a.id::text, 'accountId', a.account_id, 'accountName', a.account_name,
+          'sender', a.sender, 'customerName', a.customer_name)) || '{"manualRetry": true}'::jsonb,
+        failed_payload = NULL, published_at = NULL
+      FROM audio_messages a
+      WHERE a.id = o.audio_id AND a.transcript IS NULL AND COALESCE(a.tone_analysis, '') LIKE 'تعذر التفريغ%' ${idFilter} ${accountFilter}
+      RETURNING o.audio_id
+    `);
+    if (rows.length) {
+      await tx.$executeRaw(Prisma.sql`UPDATE audio_messages SET tone_analysis = NULL WHERE id IN (${Prisma.join(rows.map(r => r.audio_id))})`);
+    }
+    return rows.length;
+  });
+}
+
+// مسار ملف الفويس على السيرفر (عشان يتسمع من الموقع)
+async function getAudioFile(id) {
+  const rows = await getPrisma().$queryRaw(Prisma.sql`SELECT id, account_id, file_path, chat_id, customer_phone FROM audio_messages WHERE id = ${BigInt(id)}`);
+  return rows[0] || null;
 }
 
 async function getAudioJobState(id) {
@@ -716,7 +849,7 @@ async function updateAudioTranscript(id, transcript, toneAnalysis) {
     if (updated) await bumpDailyReportRevision(tx, updated.account_id, getLocalDateString(new Date(updated.timestamp)));
     // الفويس اتفرّغ بعد تقييم الشات → نعلّم الشات إنه محتاج يتقيّم تاني عشان الفويس يدخل في الحكم.
     if (updated && updated.chat_id) {
-      await tx.$executeRaw(Prisma.sql`UPDATE customer_profiles SET qc_source_at = NULL WHERE chat_id = ${updated.chat_id}`);
+      await tx.$executeRaw(Prisma.sql`UPDATE chat_qc SET qc_source_at = NULL WHERE chat_id = ${updated.chat_id} AND account_id = ${updated.account_id}`);
     }
   });
 }
@@ -1209,6 +1342,30 @@ async function purgeExpiredData() {
   });
 }
 
+const UPTIME_BUCKET_MS = 5 * 60000;
+async function recordAccountUptime(accountId, at = Date.now()) {
+  const p = getPrisma();
+  if (!p || !accountId) return;
+  const bucket = new Date(Math.floor(Number(at) / UPTIME_BUCKET_MS) * UPTIME_BUCKET_MS);
+  await p.$executeRaw(Prisma.sql`INSERT INTO account_uptime (account_id, bucket_at) VALUES (${String(accountId)}, ${bucket}) ON CONFLICT DO NOTHING`);
+}
+// الفترات اللي البرنامج كان متصل فيها: Map(accountId → Set(بداية كل 5 دقايق بالـ ms)) + أول تسجيل لكل حساب
+async function getAccountUptime(fromIso, toIso) {
+  const p = getPrisma();
+  const result = { buckets: new Map(), firstAt: new Map(), bucketMs: UPTIME_BUCKET_MS };
+  if (!p) return result;
+  const [rows, firsts] = await Promise.all([
+    p.$queryRaw(Prisma.sql`SELECT account_id, bucket_at FROM account_uptime WHERE bucket_at >= ${new Date(Date.parse(fromIso) - UPTIME_BUCKET_MS)} AND bucket_at < ${new Date(toIso)}`),
+    p.$queryRaw(Prisma.sql`SELECT account_id, MIN(bucket_at) AS first_at FROM account_uptime GROUP BY account_id`)
+  ]);
+  for (const r of rows) {
+    if (!result.buckets.has(r.account_id)) result.buckets.set(r.account_id, new Set());
+    result.buckets.get(r.account_id).add(new Date(r.bucket_at).getTime());
+  }
+  for (const r of firsts) result.firstAt.set(r.account_id, new Date(r.first_at).getTime());
+  return result;
+}
+
 async function recordSalesChatSeen(accountId, chatId, unreadCount = 0, seenAt = new Date().toISOString()) {
   if (!accountId || !chatId) return;
   // seen_at يتحرك فقط لما السيلز يفتح الشات فعلًا (unread = 0). زيادة العداد عند وصول رسالة جديدة
@@ -1226,15 +1383,33 @@ async function recordSalesChatSeen(accountId, chatId, unreadCount = 0, seenAt = 
   `);
 }
 
-async function getCustomerProfile(chatId) {
+// ملف الطالب + تقييم الشات مع سيلز معين (accountId)، أو آخر تقييم لو مفيش سيلز محدد
+async function getCustomerProfile(chatId, accountId = null) {
   if (!chatId) return null;
-  const rows = await getPrisma().$queryRaw(Prisma.sql`
-    SELECT chat_id, customer_phone, customer_name, first_account_name, last_account_name,
-           first_contact_at, last_contact_at, brief, status, updated_at,
-           account_id, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version
-    FROM customer_profiles WHERE chat_id = ${chatId}
-  `);
-  return rows[0] || null;
+  const accountFilter = accountId ? Prisma.sql`AND account_id = ${accountId}` : Prisma.sql``;
+  const [rows, qcRows] = await Promise.all([
+    getPrisma().$queryRaw(Prisma.sql`
+      SELECT chat_id, customer_phone, customer_name, first_account_name, last_account_name,
+             first_contact_at, last_contact_at, brief, status, updated_at
+      FROM customer_profiles WHERE chat_id = ${chatId}
+    `),
+    getPrisma().$queryRaw(Prisma.sql`
+      SELECT account_id, account_name, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version, disputed_at, dispute_note, disputed_by
+      FROM chat_qc WHERE chat_id = ${chatId} ${accountFilter}
+      ORDER BY qc_evaluated_at DESC NULLS LAST LIMIT 1
+    `)
+  ]);
+  const profile = rows[0] || null, qc = qcRows[0] || null;
+  if (!profile && !qc) return null;
+  return {
+    ...(profile || { chat_id: chatId }),
+    account_id: qc ? qc.account_id : (accountId || null),
+    qc_account_name: qc ? qc.account_name : null,
+    qc_score: qc ? qc.qc_score : null, qc_payload: qc ? qc.qc_payload : null,
+    qc_evaluated_at: qc ? qc.qc_evaluated_at : null, qc_source_at: qc ? qc.qc_source_at : null,
+    playbook_version: qc ? qc.playbook_version : null,
+    disputed_at: qc ? qc.disputed_at : null, dispute_note: qc ? qc.dispute_note : null, disputed_by: qc ? qc.disputed_by : null
+  };
 }
 
 async function saveCustomerProfile({ chatId, customerPhone, customerName, firstAccountName, lastAccountName, brief, status = 'active' }) {
@@ -1259,21 +1434,187 @@ async function saveCustomerProfile({ chatId, customerPhone, customerName, firstA
 }
 
 /** حفظ تقييم QC للشات (مرتبط بملف الطالب). qcSourceAt = توقيت آخر رسالة شملها التقييم. */
-async function saveChatQc({ chatId, accountId, qc, qcSourceAt }) {
-  if (!chatId || !qc) return null;
+async function saveChatQc({ chatId, accountId, accountName = null, qc, qcSourceAt }) {
+  if (!chatId || !qc || !accountId) return null;
   const score = qc.evidenceStatus === 'insufficient' ? null : Math.max(0, Math.min(100, Math.round(Number(qc.overallScore) || 0)));
   const rows = await getPrisma().$queryRaw(Prisma.sql`
-    UPDATE customer_profiles SET
-      account_id = COALESCE(${accountId || null}, account_id),
-      qc_score = ${score},
-      qc_payload = ${JSON.stringify(qc)}::jsonb,
-      qc_evaluated_at = NOW(),
-      qc_source_at = ${qcSourceAt ? new Date(qcSourceAt) : null},
-      playbook_version = ${PLAYBOOK_VERSION}
-    WHERE chat_id = ${chatId}
+    INSERT INTO chat_qc (account_id, chat_id, account_name, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version)
+    VALUES (${accountId}, ${chatId}, ${accountName || null}, ${score}, ${JSON.stringify(qc)}::jsonb, NOW(), ${qcSourceAt ? new Date(qcSourceAt) : null}, ${PLAYBOOK_VERSION})
+    ON CONFLICT (account_id, chat_id) DO UPDATE SET
+      account_name = COALESCE(EXCLUDED.account_name, chat_qc.account_name),
+      qc_score = EXCLUDED.qc_score, qc_payload = EXCLUDED.qc_payload,
+      qc_evaluated_at = NOW(), qc_source_at = EXCLUDED.qc_source_at, playbook_version = EXCLUDED.playbook_version,
+      disputed_at = NULL
     RETURNING chat_id, qc_score, qc_evaluated_at
   `);
+  await getPrisma().$executeRaw(Prisma.sql`
+    UPDATE qc_feedback SET new_score = ${score}, resolved_at = NOW()
+    WHERE account_id = ${accountId} AND chat_id = ${chatId} AND resolved_at IS NULL
+  `);
   return rows[0] || null;
+}
+
+/** المدير قال "التقييم ده غلط": يطلع من المتوسط ويتقيّم تاني في الدورة الجاية بملاحظته. */
+async function disputeChatQc({ chatId, accountId, note = '', userName = '' }) {
+  if (!chatId || !accountId) return null;
+  const cleanNote = String(note || '').trim().slice(0, 1000);
+  const rows = await getPrisma().$queryRaw(Prisma.sql`
+    UPDATE chat_qc SET disputed_at = NOW(), dispute_note = ${cleanNote || null}, disputed_by = ${userName || null}, qc_source_at = NULL
+    WHERE account_id = ${accountId} AND chat_id = ${chatId}
+    RETURNING qc_score
+  `);
+  if (!rows.length) return null;
+  await getPrisma().$executeRaw(Prisma.sql`
+    INSERT INTO qc_feedback (account_id, chat_id, user_name, note, old_score)
+    VALUES (${accountId}, ${chatId}, ${userName || null}, ${cleanNote || null}, ${rows[0].qc_score})
+  `);
+  return { oldScore: rows[0].qc_score };
+}
+
+/** دقة التقييم: كام تقييم المديرين قالوا عليه غلط، واتغير قد إيه بعد إعادة التقييم. */
+async function getQcFeedbackStats(days = 30) {
+  const since = new Date(Date.now() - Math.max(1, Number(days) || 30) * 86400000);
+  const [[totals], recent] = await Promise.all([
+    getPrisma().$queryRaw(Prisma.sql`
+      SELECT (SELECT COUNT(*)::int FROM chat_qc WHERE qc_evaluated_at >= ${since}) AS evaluated,
+             COUNT(*)::int AS disputed,
+             COUNT(*) FILTER (WHERE resolved_at IS NULL)::int AS pending,
+             ROUND(AVG(ABS(new_score - old_score)) FILTER (WHERE new_score IS NOT NULL AND old_score IS NOT NULL))::int AS avg_change
+      FROM qc_feedback WHERE created_at >= ${since}`),
+    getPrisma().$queryRaw(Prisma.sql`
+      SELECT f.chat_id, f.account_id, c.account_name, f.user_name, f.note, f.old_score, f.new_score, f.created_at, f.resolved_at
+      FROM qc_feedback f LEFT JOIN chat_qc c ON c.chat_id = f.chat_id AND c.account_id = f.account_id
+      WHERE f.created_at >= ${since} ORDER BY f.created_at DESC LIMIT 30`)
+  ]);
+  return { ...totals, recent };
+}
+
+// ─── الرسايل الممسوحة والمتعدلة ─────────────────────────────────────────────────
+async function recordMessageChange({ accountId, chatId = null, messageId, kind, newText = null, at = null }) {
+  if (!accountId || !messageId || !['deleted', 'edited'].includes(kind)) return null;
+  const [orig] = await getPrisma().$queryRaw(Prisma.sql`
+    SELECT chat_id, sender, text, customer_name, account_name FROM messages WHERE account_id = ${accountId} AND message_id = ${messageId} LIMIT 1
+  `);
+  // رسالة مش متسجلة عندنا أصلًا (اتمسحت قبل ما البرنامج يشتغل) → مفيش حاجة نقارنها
+  if (!orig) return null;
+  const oldText = orig.text;
+  const clean = newText === null || newText === undefined ? null : String(newText).trim();
+  if (kind === 'edited' && (!clean || clean === String(oldText || '').trim())) return null;
+  const [dup] = await getPrisma().$queryRaw(Prisma.sql`
+    SELECT id FROM message_changes WHERE account_id = ${accountId} AND message_id = ${messageId} AND kind = ${kind}
+      AND COALESCE(new_text, '') = ${clean || ''} LIMIT 1
+  `);
+  if (dup) return null;
+  const changedAt = at ? new Date(at) : new Date();
+  const [row] = await getPrisma().$queryRaw(Prisma.sql`
+    INSERT INTO message_changes (account_id, chat_id, message_id, kind, sender, old_text, new_text, changed_at)
+    VALUES (${accountId}, ${chatId || orig?.chat_id || null}, ${messageId}, ${kind}, ${orig?.sender || null}, ${oldText}, ${clean}, ${isNaN(changedAt) ? new Date() : changedAt})
+    RETURNING id, chat_id, sender, old_text, new_text, changed_at
+  `);
+  return row ? { ...row, customerName: orig?.customer_name || '', accountName: orig?.account_name || '' } : null;
+}
+
+async function getMessageChanges({ chatId, accountIds = null }) {
+  if (!chatId) return [];
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  return await getPrisma().$queryRaw(Prisma.sql`
+    SELECT account_id, message_id, kind, sender, old_text, new_text, changed_at FROM message_changes
+    WHERE chat_id = ${chatId} ${accountFilter} ORDER BY changed_at
+  `);
+}
+
+// ─── تنبيهات المدير ────────────────────────────────────────────────────────────
+async function createManagerAlert({ kind, accountId = null, accountName = null, chatId = null, dedupeKey, title, detail = '' }) {
+  if (!kind || !dedupeKey || !title) return null;
+  const rows = await getPrisma().$queryRaw(Prisma.sql`
+    INSERT INTO manager_alerts (kind, account_id, account_name, chat_id, dedupe_key, title, detail)
+    VALUES (${kind}, ${accountId}, ${accountName}, ${chatId}, ${String(dedupeKey).slice(0, 500)}, ${title}, ${String(detail || '').slice(0, 2000)})
+    ON CONFLICT (dedupe_key) DO NOTHING
+    RETURNING id
+  `);
+  return rows[0] || null;
+}
+
+async function getManagerAlerts({ accountIds = null, limit = 50 } = {}) {
+  const accountFilter = Array.isArray(accountIds) ? Prisma.sql`WHERE account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
+  return await getPrisma().$queryRaw(Prisma.sql`
+    SELECT id::text AS id, kind, account_id, account_name, chat_id, title, detail, created_at FROM manager_alerts
+    ${accountFilter} ORDER BY created_at DESC LIMIT ${Math.max(1, Math.min(200, Number(limit) || 50))}
+  `);
+}
+
+/** التنبيهات اللي لسه متبعتتش: بتتبعت مرة واحدة وبتتعلم إنها اتبعتت في نفس الخطوة. */
+async function takeUnsentAlerts() {
+  return await getPrisma().$queryRaw(Prisma.sql`
+    UPDATE manager_alerts SET sent_at = NOW()
+    WHERE id IN (SELECT id FROM manager_alerts WHERE sent_at IS NULL ORDER BY id LIMIT 50)
+    RETURNING id::text AS id, kind, account_id, account_name, chat_id, title, detail, created_at
+  `);
+}
+
+/** طلاب قالوا هيدفعوا وآخر رسالة في الشات منهم ومحدش رد عليها من أكتر من minutes دقيقة (آخر 24 ساعة). */
+// ─── سحب شات كامل من واتساب ─────────────────────────────────────────────────────
+/** يطلب سحب الشات، إلا لو فيه طلب لسه شغال أو اتسحب بنجاح من أقل من freshMinutes دقيقة. */
+async function requestChatSync({ accountId, chatId, requestedBy = null, freshMinutes = 0 }) {
+  if (!accountId || !chatId) return null;
+  const [last] = await getPrisma().$queryRaw(Prisma.sql`
+    SELECT id::text AS id, status, created_at, done_at FROM chat_sync_requests
+    WHERE account_id = ${accountId} AND chat_id = ${chatId} ORDER BY id DESC LIMIT 1
+  `);
+  if (last && (last.status === 'pending' || last.status === 'running') && Date.now() - new Date(last.created_at).getTime() < 15 * 60000) return { id: last.id, existing: true };
+  if (last && last.status === 'done' && freshMinutes > 0 && Date.now() - new Date(last.done_at).getTime() < freshMinutes * 60000) return { id: last.id, fresh: true };
+  const [row] = await getPrisma().$queryRaw(Prisma.sql`
+    INSERT INTO chat_sync_requests (account_id, chat_id, requested_by) VALUES (${accountId}, ${chatId}, ${requestedBy}) RETURNING id::text AS id
+  `);
+  return { id: row.id, created: true };
+}
+
+async function getChatSyncStatus({ accountId, chatId }) {
+  const [row] = await getPrisma().$queryRaw(Prisma.sql`
+    SELECT id::text AS id, status, result, created_at, done_at FROM chat_sync_requests
+    WHERE account_id = ${accountId} AND chat_id = ${chatId} ORDER BY id DESC LIMIT 1
+  `);
+  return row || null;
+}
+
+/** البرنامج بياخد الطلبات الجديدة للحسابات اللي مفتوحة عنده. */
+async function takeChatSyncRequests(accountIds = []) {
+  if (!accountIds.length) return [];
+  return await getPrisma().$queryRaw(Prisma.sql`
+    UPDATE chat_sync_requests SET status = 'running', started_at = NOW()
+    WHERE id IN (
+      SELECT id FROM chat_sync_requests
+      WHERE (status = 'pending' OR (status = 'running' AND started_at < NOW() - INTERVAL '15 minutes'))
+        AND account_id IN (${Prisma.join(accountIds)})
+      ORDER BY id LIMIT 3
+    )
+    RETURNING id::text AS id, account_id, chat_id
+  `);
+}
+
+async function finishChatSync(id, { error = null, result = null } = {}) {
+  await getPrisma().$executeRaw(Prisma.sql`
+    UPDATE chat_sync_requests SET status = ${error ? 'error' : 'done'}, done_at = NOW(),
+      result = ${JSON.stringify(error ? { error: String(error) } : (result || {}))}::jsonb
+    WHERE id = ${BigInt(id)}
+  `);
+}
+
+async function getCommittedWaitingChats(minutes = 20) {
+  const olderThan = new Date(Date.now() - Math.max(1, Number(minutes) || 20) * 60000);
+  const since = new Date(Date.now() - 24 * 3600000);
+  return await getPrisma().$queryRaw(Prisma.sql`
+    WITH last_msg AS (
+      SELECT DISTINCT ON (chat_id, account_id) chat_id, account_id, sender, timestamp, customer_name, customer_phone FROM (
+        SELECT chat_id, account_id, sender, timestamp, customer_name, customer_phone FROM messages WHERE timestamp >= ${since} AND chat_id IS NOT NULL
+        UNION ALL
+        SELECT chat_id, account_id, sender, timestamp, customer_name, customer_phone FROM audio_messages WHERE timestamp >= ${since} AND chat_id IS NOT NULL
+      ) x ORDER BY chat_id, account_id, timestamp DESC
+    )
+    SELECT l.chat_id, l.account_id, c.account_name, l.timestamp AS last_at, l.customer_name, l.customer_phone, c.qc_payload->'deal'->>'evidence' AS evidence
+    FROM last_msg l JOIN chat_qc c ON c.chat_id = l.chat_id AND c.account_id = l.account_id
+    WHERE l.sender <> 'sales' AND l.timestamp < ${olderThan} AND c.qc_payload->'deal'->>'status' = 'committed'
+  `);
 }
 
 /**
@@ -1294,14 +1635,14 @@ async function getChatsNeedingQc({ since, limit = 200 } = {}) {
     )
     SELECT r.chat_id, r.account_id, r.last_at
     FROM recent r
-    LEFT JOIN customer_profiles cp ON cp.chat_id = r.chat_id
-    WHERE (cp.chat_id IS NULL OR cp.qc_source_at IS NULL OR cp.qc_source_at < r.last_at
+    LEFT JOIN chat_qc cp ON cp.chat_id = r.chat_id AND cp.account_id = r.account_id
+    WHERE r.account_id IS NOT NULL AND (cp.chat_id IS NULL OR cp.qc_source_at IS NULL OR cp.qc_source_at < r.last_at
       -- تقييمات قديمة من قبل إضافة حالة الصفقة → تتقيّم تاني
       OR (cp.qc_payload IS NOT NULL AND (cp.qc_payload->'deal' IS NULL OR cp.qc_payload->'conduct' IS NULL)))
       -- استنى تفريغ الفويسات الحديثة (آخر ساعتين) قبل التقييم، عشان الحكم يكون على الكلام كله.
       AND NOT EXISTS (
         SELECT 1 FROM audio_messages a JOIN audio_job_outbox o ON o.audio_id = a.id
-        WHERE a.chat_id = r.chat_id AND a.transcript IS NULL AND o.payload <> '{}'::jsonb
+        WHERE a.chat_id = r.chat_id AND a.account_id = r.account_id AND a.transcript IS NULL AND o.payload <> '{}'::jsonb
           AND a.timestamp >= NOW() - INTERVAL '2 hours'
       )
     ORDER BY r.last_at DESC
@@ -1314,9 +1655,10 @@ async function getQcSummary({ since, accountIds = null } = {}) {
   const sinceDate = since ? new Date(since) : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
   const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND cp.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
   const rows = await getPrisma().$queryRaw(Prisma.sql`
-    SELECT cp.chat_id, cp.account_id, cp.last_account_name, cp.customer_name, cp.customer_phone,
-           cp.qc_score, cp.qc_payload, cp.qc_evaluated_at
-    FROM customer_profiles cp
+    SELECT cp.chat_id, cp.account_id, COALESCE(cp.account_name, pr.last_account_name) AS last_account_name, pr.customer_name, pr.customer_phone,
+           CASE WHEN cp.disputed_at IS NULL THEN cp.qc_score END AS qc_score, cp.qc_payload, cp.qc_evaluated_at
+    FROM chat_qc cp
+    LEFT JOIN customer_profiles pr ON pr.chat_id = cp.chat_id
     WHERE cp.qc_evaluated_at >= ${sinceDate} AND cp.qc_payload IS NOT NULL ${accountFilter} AND ${Prisma.raw(excludedChatSql('cp'))}
     ORDER BY cp.qc_evaluated_at DESC
     LIMIT 2000
@@ -1353,11 +1695,12 @@ async function getUnansweredQuestions({ since, accountIds = null, onlyMissingFro
   const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND cp.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
   const playbookFilter = onlyMissingFromPlaybook ? Prisma.sql`AND COALESCE((q.item->>'inPlaybook')::boolean, false) = false` : Prisma.sql``;
   const rows = await getPrisma().$queryRaw(Prisma.sql`
-    SELECT cp.chat_id, cp.account_id, cp.last_account_name, cp.customer_name, cp.customer_phone, cp.qc_evaluated_at,
+    SELECT cp.chat_id, cp.account_id, COALESCE(cp.account_name, pr.last_account_name) AS last_account_name, pr.customer_name, pr.customer_phone, cp.qc_evaluated_at,
            q.item->>'question' AS question, q.item->>'time' AS asked_time, q.item->>'askedBy' AS asked_by,
            q.item->>'status' AS status, q.item->>'salesReply' AS sales_reply,
            COALESCE((q.item->>'inPlaybook')::boolean, false) AS in_playbook, q.item->>'playbookAnswer' AS playbook_answer
-    FROM customer_profiles cp
+    FROM chat_qc cp
+    LEFT JOIN customer_profiles pr ON pr.chat_id = cp.chat_id
     CROSS JOIN LATERAL jsonb_array_elements(COALESCE(cp.qc_payload->'unansweredQuestions', '[]'::jsonb)) AS q(item)
     WHERE cp.qc_evaluated_at >= ${sinceDate} ${accountFilter} ${playbookFilter}
     ORDER BY cp.qc_evaluated_at DESC
@@ -1380,16 +1723,17 @@ async function getQcChats({ since, until = null, accountIds = null, limit = 1000
   const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND cp.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
   const rows = await getPrisma().$queryRaw(Prisma.sql`
     WITH active AS (
-      SELECT chat_id, MAX(timestamp) AS last_at, COUNT(*)::int AS msgs FROM (
-        SELECT chat_id, timestamp FROM messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
+      SELECT chat_id, account_id, MAX(timestamp) AS last_at, COUNT(*)::int AS msgs FROM (
+        SELECT chat_id, account_id, timestamp FROM messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
         UNION ALL
-        SELECT chat_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
-      ) x GROUP BY chat_id
+        SELECT chat_id, account_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
+      ) x GROUP BY chat_id, account_id
     )
-    SELECT cp.chat_id, cp.account_id, cp.last_account_name, cp.customer_name, cp.customer_phone,
-           cp.qc_score, cp.qc_payload, cp.qc_evaluated_at, a.last_at, a.msgs
+    SELECT cp.chat_id, cp.account_id, COALESCE(cp.account_name, pr.last_account_name) AS last_account_name, pr.customer_name, pr.customer_phone,
+           CASE WHEN cp.disputed_at IS NULL THEN cp.qc_score END AS qc_score, cp.qc_payload, cp.qc_evaluated_at, cp.disputed_at, a.last_at, a.msgs
     FROM active a
-    JOIN customer_profiles cp ON cp.chat_id = a.chat_id
+    JOIN chat_qc cp ON cp.chat_id = a.chat_id AND cp.account_id = a.account_id
+    LEFT JOIN customer_profiles pr ON pr.chat_id = cp.chat_id
     WHERE cp.qc_payload IS NOT NULL ${accountFilter}
     ORDER BY cp.qc_score ASC NULLS LAST, a.last_at DESC
     LIMIT ${Math.max(1, Math.min(5000, Number(limit) || 1000))}
@@ -1399,7 +1743,8 @@ async function getQcChats({ since, until = null, accountIds = null, limit = 1000
     customer: realCustomerName(row.customer_name, row.chat_id) || formatPhoneNumber(row.customer_phone) || 'رقم غير معروف',
     customerPhone: row.customer_phone && !String(row.chat_id || '').startsWith(String(row.customer_phone).replace(/\D/g, '') + '@lid') ? formatPhoneNumber(row.customer_phone) : '',
     score: row.qc_score === null || row.qc_score === undefined ? null : Number(row.qc_score),
-    qc: row.qc_payload || {}, lastAt: row.last_at, messagesInPeriod: Number(row.msgs) || 0
+    qc: row.qc_payload || {}, lastAt: row.last_at, messagesInPeriod: Number(row.msgs) || 0,
+    disputed: Boolean(row.disputed_at)
   }));
 }
 
@@ -1420,16 +1765,16 @@ async function countChatsPendingQc({ since, until = null, accountIds = null } = 
   const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
   const [row] = await getPrisma().$queryRaw(Prisma.sql`
     WITH active AS (
-      SELECT chat_id, MAX(timestamp) AS last_at FROM (
+      SELECT chat_id, account_id, MAX(timestamp) AS last_at FROM (
         SELECT chat_id, account_id, timestamp FROM messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
         UNION ALL
         SELECT chat_id, account_id, timestamp FROM audio_messages WHERE timestamp >= ${sinceDate} AND timestamp < ${untilDate} AND chat_id IS NOT NULL
       ) x
-      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter' ${accountFilter} AND ${Prisma.raw(excludedChatSql('x'))}
-      GROUP BY chat_id
+      WHERE chat_id NOT LIKE '%@g.us' AND chat_id NOT LIKE '%@broadcast' AND chat_id NOT LIKE '%@newsletter' AND account_id IS NOT NULL ${accountFilter} AND ${Prisma.raw(excludedChatSql('x'))}
+      GROUP BY chat_id, account_id
     )
     SELECT COUNT(*)::int AS pending FROM active a
-    LEFT JOIN customer_profiles cp ON cp.chat_id = a.chat_id
+    LEFT JOIN chat_qc cp ON cp.chat_id = a.chat_id AND cp.account_id = a.account_id
     WHERE cp.chat_id IS NULL OR cp.qc_source_at IS NULL OR cp.qc_source_at < a.last_at OR (cp.qc_payload IS NOT NULL AND (cp.qc_payload->'deal' IS NULL OR cp.qc_payload->'conduct' IS NULL))
   `);
   return Number(row?.pending) || 0;
@@ -1487,9 +1832,12 @@ module.exports = {
   getDailyReportRevision, getCachedDailyReport, storeDailyReportCache,
   recordGeminiUsage, REPORT_PROMPT_VERSION, getLeadFollowupContacts, saveSalesDailyScores, getMonthlySalesScores,
   DATA_RETENTION_DAYS, DATA_RETENTION_MS,
-  recordSalesChatSeen, getCustomerProfile, saveCustomerProfile, getActiveChatsForDate: filtered(getActiveChatsForDate),
+  recordSalesChatSeen, recordAccountUptime, getAccountUptime, getCustomerProfile, saveCustomerProfile, getActiveChatsForDate: filtered(getActiveChatsForDate),
   saveChatQc, getChatsNeedingQc: filtered(getChatsNeedingQc), getQcSummary, getUnansweredQuestions: filtered(getUnansweredQuestions), getQcChats: filtered(getQcChats), exportMessagesCsvRows, countChatsPendingQc, LAST7_MS, getCairoDayStart, getAccountsFirstActivity,
-  markAudioJobFailed,
+  markAudioJobFailed, retryFailedAudio, getAudioFile, getGeminiCostSummary,
+  disputeChatQc, getQcFeedbackStats, recordMessageChange, getMessageChanges,
+  createManagerAlert, getManagerAlerts, takeUnsentAlerts, getCommittedWaitingChats,
+  requestChatSync, getChatSyncStatus, takeChatSyncRequests, finishChatSync,
   // Prisma instance مباشر للاستخدام الداخلي إن احتجت
   getPrisma
 };

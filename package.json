@@ -10,7 +10,8 @@
     "start:dev": "node server.js",
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev --skip-generate",
-    "db:status": "prisma migrate status"
+    "db:status": "prisma migrate status",
+    "test": "node --test tests/"
   },
   "keywords": [],
   "author": "",

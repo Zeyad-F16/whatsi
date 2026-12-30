@@ -2284,3 +2284,36 @@ button.qcx-kpi.active { border-color:var(--accent-teal); box-shadow:0 0 0 1px va
 .tl-c-slack { color: #fca5a5; }
 .tl-total { opacity: 0.7; }
 .att-timeline td.num { white-space: nowrap; }
+.att-kpis span.warn b { color: #fbbf24; }
+
+/* تنبيه فصل واتساب */
+.capture-alert { margin: 0 0 14px; padding: 12px 16px; border-radius: 10px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4); color: #fecaca; line-height: 1.7; }
+.capture-alert.hidden { display: none; }
+/* أزرار الفويس */
+.audio-actions { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+.audio-btn { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.15); color: inherit; border-radius: 8px; padding: 4px 10px; cursor: pointer; font: inherit; font-size: 0.85em; }
+.audio-btn:disabled { opacity: 0.6; cursor: default; }
+.audio-player { height: 32px; max-width: 100%; }
+
+/* تنبيهات المدير */
+.alerts-wrap { position: relative; display: inline-block; }
+.alerts-btn { position: relative; }
+.alerts-badge { background: #ef4444; color: #fff; border-radius: 999px; font-size: 0.72em; padding: 1px 7px; margin-inline-start: 6px; }
+.alerts-badge.hidden, .alerts-panel.hidden { display: none; }
+.alerts-panel { position: absolute; top: calc(100% + 8px); inset-inline-end: 0; width: min(420px, 92vw); max-height: 70vh; overflow-y: auto; background: #111827; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.5); z-index: 1000; padding: 6px; }
+.alert-item { display: flex; flex-direction: column; gap: 3px; width: 100%; text-align: start; background: transparent; border: 0; border-bottom: 1px solid rgba(255,255,255,0.06); color: inherit; padding: 10px; cursor: pointer; font: inherit; border-radius: 8px; }
+.alert-item:hover { background: rgba(255,255,255,0.05); }
+.alert-item.unseen { background: rgba(239, 68, 68, 0.08); }
+.alert-item b { font-size: 0.92em; line-height: 1.6; }
+.alert-item span { font-size: 0.84em; opacity: 0.85; line-height: 1.6; }
+.alert-item small { font-size: 0.75em; opacity: 0.6; }
+.alerts-empty { padding: 14px; opacity: 0.7; line-height: 1.7; font-size: 0.88em; }
+.modal-large { width: min(980px, 96vw); max-height: 92vh; overflow-y: auto; }
+/* الرسايل الممسوحة والمتعدلة + الاعتراض على التقييم */
+.clk-change { font-size: 0.78em; margin-top: 4px; padding: 3px 8px; border-radius: 6px; }
+.clk-deleted { background: rgba(239, 68, 68, 0.15); color: #fca5a5; }
+.clk-edited { background: rgba(245, 158, 11, 0.13); color: #fcd34d; }
+.clk-was-deleted { border-style: dashed !important; }
+.clk-qc-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.clk-disputed { font-size: 0.85em; color: #fcd34d; }
+.clk-sync { margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.25); font-size: 0.86em; line-height: 1.8; display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }

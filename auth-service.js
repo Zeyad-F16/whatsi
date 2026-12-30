@@ -48,6 +48,13 @@ function hashPassword(plainPassword) {
   return bcrypt.hashSync(String(plainPassword), 10);
 }
 
+const MIN_PASSWORD_LENGTH = 8;
+function assertStrongPassword(password) {
+  const value = String(password || '');
+  if (value.length < MIN_PASSWORD_LENGTH) throw new Error(`كلمة السر لازم تكون ${MIN_PASSWORD_LENGTH} حروف على الأقل`);
+  if (!/[A-Za-z\u0600-\u06FF]/.test(value) || !/\d/.test(value)) throw new Error('كلمة السر لازم يكون فيها حروف وأرقام');
+}
+
 function verifyPassword(inputPassword, storedPassword) {
   if (!storedPassword || inputPassword === undefined || inputPassword === null) return false;
   const inputStr = String(inputPassword);
@@ -59,8 +66,9 @@ function verifyPassword(inputPassword, storedPassword) {
       return false;
     }
   }
-  // التوافق المباشر مع كلمات المرور المدخلة يدوياً كنص عادي عبر pgAdmin
-  return storedPassword === inputStr;
+  // التوافق مع كلمات المرور المدخلة يدوياً كنص عادي عبر pgAdmin (مقارنة ثابتة الوقت)
+  const a = Buffer.from(String(storedPassword)), b = Buffer.from(inputStr);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function formatUser(user) {
@@ -134,9 +142,10 @@ async function login(username, password) {
     }
   }
 
-  // إنشاء توكن الجلسة (صالح لمدة 30 يوماً)
+  // إنشاء توكن الجلسة (صالح لمدة 14 يوم)، ومسح الجلسات المنتهية
   const token = crypto.randomBytes(48).toString('hex');
-  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
+  prisma.userSession.deleteMany({ where: { expiresAt: { lt: new Date() } } }).catch(() => {});
 
   await prisma.userSession.create({
     data: {
@@ -206,9 +215,7 @@ async function createUser({ username, password, name = '', role = ROLES.SALES_MA
   if (!username || !String(username).trim()) {
     throw new Error('اسم المستخدم مطلوب');
   }
-  if (!password || String(password).length < 4) {
-    throw new Error('كلمة السر يجب ألا تقل عن 4 أحرف');
-  }
+  assertStrongPassword(password);
 
   const cleanUsername = String(username).trim();
   const prisma = db.getPrisma();
@@ -282,7 +289,9 @@ async function updateUser(id, { password, name, role, allAccounts, allowedAccoun
     }
   }
 
-  if (password && String(password).trim().length >= 4) {
+  const passwordChanged = Boolean(password && String(password).trim());
+  if (passwordChanged) {
+    assertStrongPassword(password);
     dataToUpdate.password = hashPassword(password);
   }
 
@@ -290,6 +299,10 @@ async function updateUser(id, { password, name, role, allAccounts, allowedAccoun
     where: { id: userId },
     data: dataToUpdate
   });
+  // تغيير كلمة السر أو الصلاحيات بيقفل كل الجلسات القديمة للمستخدم ده
+  if (passwordChanged || role !== undefined || allAccounts !== undefined || allowedAccounts !== undefined) {
+    await prisma.userSession.deleteMany({ where: { userId } });
+  }
 
   return formatUser(updated);
 }

@@ -769,6 +769,12 @@
           <span class="user-display-name" id="user-display-name">مستخدم</span>
           <span class="role-badge" id="user-role-badge">الدور</span>
         </div>
+        <div class="alerts-wrap">
+          <button class="header-action-btn alerts-btn" id="header-btn-alerts" onclick="toggleAlertsPanel()" title="تنبيهات فورية: طالب جاهز يدفع ومستني رد، سعر غلط، فلوس برة الشركة، رسالة اتمسحت">
+            <span>🔔 التنبيهات</span><b class="alerts-badge hidden" id="alerts-badge">0</b>
+          </button>
+          <div class="alerts-panel hidden" id="alerts-panel"></div>
+        </div>
         <button class="header-action-btn board-only-btn" id="header-btn-users" onclick="openUsersModal()" title="إدارة المستخدمين والصلاحيات">
           <span>👥 إدارة المستخدمين</span>
         </button>
@@ -785,7 +791,8 @@
     <!-- AI AUDIT & REPORT DASHBOARD -->
     <section id="view-dashboard" class="viewport-view active">
       <div class="web-dashboard-scroll">
-        
+        <div id="capture-alert" class="capture-alert hidden" role="alert"></div>
+
         <!-- Top KPI Overview Cards -->
         <section class="web-kpi-grid">
           <div class="web-kpi-card">
@@ -849,6 +856,10 @@
             <button class="toolbar-btn" onclick="openSettingsModal()" title="أرقام المدير والفريق اللي شاتاتها متتقيّمش ومتظهرش في التقارير">
               <span class="tb-icon">🛡️</span>
               <span>الأرقام المستبعدة</span>
+            </button>
+            <button class="toolbar-btn" onclick="openCostSettings()" title="تكلفة Gemini: تقييم الشاتات وتفريغ الفويسات">
+              <span class="tb-icon">💰</span>
+              <span>التكلفة</span>
             </button>
             <button class="toolbar-btn" onclick="testGeminiConnection()" title="فحص اتصال Gemini">
               <span class="tb-icon">⚡</span>
@@ -1017,7 +1028,7 @@
               </div>
               <div class="time-field">
                 <label class="input-sublabel" for="account-work-end">وقت نهاية العمل (يومياً):</label>
-                <input type="time" id="account-work-end" value="19:00" class="time-input" />
+                <input type="time" id="account-work-end" value="18:00" class="time-input" />
               </div>
             </div>
 
@@ -1081,6 +1092,28 @@
         <button class="modal-btn cancel" onclick="closeSettingsModal()">إغلاق</button>
         <button class="modal-btn save" onclick="saveInternalSettings()">حفظ الإعدادات</button>
       </div>
+    </div>
+  </div>
+
+  <div id="chat-modal" class="modal hidden">
+    <div class="modal-backdrop" onclick="document.getElementById('chat-modal').classList.add('hidden')"></div>
+    <div class="modal-content modal-large">
+      <div class="modal-header">
+        <h3>💬 الشات كامل</h3>
+        <button class="modal-close" onclick="document.getElementById('chat-modal').classList.add('hidden')">✕</button>
+      </div>
+      <div class="modal-body" id="chat-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="cost-modal" class="modal hidden">
+    <div class="modal-backdrop" onclick="document.getElementById('cost-modal').classList.add('hidden')"></div>
+    <div class="modal-content modal-medium">
+      <div class="modal-header">
+        <h3>💰 التكلفة ودقة التقييم (آخر 30 يوم)</h3>
+        <button class="modal-close" onclick="document.getElementById('cost-modal').classList.add('hidden')">✕</button>
+      </div>
+      <div class="modal-body" id="cost-modal-body">جاري التحميل...</div>
     </div>
   </div>
 
@@ -1189,7 +1222,7 @@
 
           <div style="margin-bottom: 14px;">
             <label class="input-label" for="user-edit-password">كلمة السر *</label>
-            <input type="password" id="user-edit-password" class="modal-input" placeholder="كلمة السر (4 أحرف فأكثر)" autocomplete="new-password" />
+            <input type="password" id="user-edit-password" class="modal-input" placeholder="كلمة السر (8 حروف على الأقل، حروف وأرقام)" autocomplete="new-password" />
             <p class="input-hint" id="user-password-hint">عند تعديل مستخدم موجود، اترك هذا الحقل فارغاً للإبقاء على كلمة السر الحالية دون تغيير.</p>
           </div>
 

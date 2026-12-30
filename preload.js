@@ -70,6 +70,8 @@ function sendCaptureHeartbeat() {
     dispatchedAudioCount,
     lastDispatchedAt,
     wsIntercepted: !!window.__whatsiWsIntercepted,
+    // البرنامج شغال والالتقاط شغال وواتساب متصل فعلًا (بيتسجل عشان تقرير الحضور)
+    connected: Boolean(collectionHooked && isWhatsAppConnected()),
     timestamp: new Date().toISOString(),
   });
 }
@@ -428,6 +430,7 @@ function dispatch(msg) {
 let collectionHooked = false;
 let hookedMsgCollection = null;
 let msgCollectionAddHandler = null;
+let msgCollectionChangeHandler = null;
 let msgCollectionResetHandler = null;
 let msgCollectionSyncHandler = null;
 let messageRecoveryTimer = null;
@@ -571,6 +574,10 @@ function tryHookCollection() {
   }
   if (hookedMsgCollection) {
     try {
+      if (msgCollectionChangeHandler) {
+        hookedMsgCollection.off?.('change:type', msgCollectionChangeHandler);
+        hookedMsgCollection.off?.('change:body', msgCollectionChangeHandler);
+      }
       if (msgCollectionAddHandler) hookedMsgCollection.off?.('add', msgCollectionAddHandler);
       if (msgCollectionResetHandler) hookedMsgCollection.off?.('reset', msgCollectionResetHandler);
       if (msgCollectionSyncHandler) hookedMsgCollection.off?.('sync', msgCollectionSyncHandler);
@@ -580,7 +587,12 @@ function tryHookCollection() {
   msgCollectionAddHandler = model => { void onMsgModel(model); };
   msgCollectionResetHandler = scheduleRecentMessageRecovery;
   msgCollectionSyncHandler = scheduleRecentMessageRecovery;
+  // نوع الرسالة اتغير: يا اتمسحت (revoked)، يا اتفك تشفيرها بعد ما وصلت "في انتظار الرسالة" → نسجلها دلوقتي.
+  // الـ body اتغير: يا اتعدلت، يا النص وصل متأخر → نسجلها لو مكانتش اتسجلت.
+  msgCollectionChangeHandler = model => { void onMsgChanged(model); void onMsgModel(model); };
   MsgCollection.on('add', msgCollectionAddHandler);
+  MsgCollection.on('change:type', msgCollectionChangeHandler);
+  MsgCollection.on('change:body', msgCollectionChangeHandler);
   MsgCollection.on('reset', msgCollectionResetHandler);
   MsgCollection.on('sync', msgCollectionSyncHandler);
   hookedMsgCollection = MsgCollection;
@@ -593,6 +605,41 @@ function tryHookCollection() {
 
   console.log('[Whatsi] ✅ WAWebCollections.Msg hooked — all chats monitored in background.');
   return true;
+}
+
+// ─── رسالة اتمسحت للكل أو اتعدلت ────────────────────────────────────────────
+// واتساب بيغير نوع الرسالة لـ revoked لما تتمسح، وبيغير الـ body ومعاه علامة التعديل لما تتعدل.
+const reportedChanges = new Set();
+function onMsgChanged(model) {
+  try {
+    if (!model || !accountId) return;
+    const type = model.get?.('type') ?? model.type ?? '';
+    const chatId = model.id?.remote?._serialized ?? model.get?.('id')?.remote?._serialized ?? '';
+    if (!chatId || isNonCustomerChat(chatId)) return;
+    const messageId = serializeMessageId(model);
+    if (!messageId) return;
+    let kind = null, newText = null;
+    if (type === 'revoked' || type === 'admin_revoke' || type === 'sender_revoke') {
+      kind = 'deleted';
+    } else {
+      const edited = model.get?.('latestEditMsgKey') ?? model.latestEditMsgKey
+        ?? model.get?.('latestEditSenderTimestampMs') ?? model.latestEditSenderTimestampMs;
+      if (!edited) return;
+      newText = String(model.get?.('body') ?? model.body ?? '').trim();
+      if (!newText) return;
+      kind = 'edited';
+    }
+    const key = `${messageId}|${kind}|${newText || ''}`;
+    if (reportedChanges.has(key)) return;
+    reportedChanges.add(key);
+    if (reportedChanges.size > 5000) reportedChanges.clear();
+    ipcRenderer.send('message-changed', {
+      accountId, accountName: accountName || 'سيلز', chatId, messageId, kind, newText,
+      fromMe: model.id?.fromMe === true || model.get?.('id')?.fromMe === true,
+      at: new Date().toISOString()
+    });
+    console.log(`[Whatsi] ${kind === 'deleted' ? '🗑️ رسالة اتمسحت' : '✏️ رسالة اتعدلت'} ${messageId}`);
+  } catch (_) {}
 }
 
 // ─── Set لمنع تكرار الصوتيات ────────────────────────────────────────────────
@@ -628,7 +675,7 @@ async function onAudioModel(model, options = {}) {
     const chat = model.get?.('chat')
               ?? window.require?.('WAWebCollections')?.Chat?.get?.(chatId);
     const fingerprint = messageId;
-    if (sentAudio.has(fingerprint) && !options.keyRetry) return;
+    if (sentAudio.has(fingerprint) && !options.keyRetry && !options.resync) return;
     sentAudio.add(fingerprint);
     if (sentAudio.size > 2000) sentAudio.clear();
 
@@ -709,11 +756,17 @@ async function onAudioModel(model, options = {}) {
   }
 }
 
+const PENDING_TYPES = new Set(['ciphertext', 'unknown']);
+const SYSTEM_TYPES = new Set(['protocol', 'e2e_notification', 'notification', 'notification_template', 'gp2',
+  'reaction', 'keep_in_chat', 'pin_message', 'broadcast_notification', 'debug', 'newsletter_notification',
+  'poll_update', 'message_history_bundle', 'encrypted_reaction', 'comment']);
+
 async function onMsgModel(model, options = {}) {
   try {
     if (!model) return;
 
     const type = model.get?.('type') ?? model.type ?? '';
+    if (type === 'revoked' || type === 'admin_revoke' || type === 'sender_revoke') { onMsgChanged(model); return; }
 
     // ─── رسائل صوتية (ptt = push-to-talk, audio) ───────────────────────────
     if (type === 'ptt' || type === 'audio') {
@@ -722,17 +775,41 @@ async function onMsgModel(model, options = {}) {
     }
 
     // ─── رسائل نصية ─────────────────────────────────────────────────────────
+    // رسالة لسه متفكش تشفيرها ("في انتظار الرسالة"): بتتسجل لما نوعها يتغير (change:type)
+    if (PENDING_TYPES.has(type)) return;
+    // إشعارات النظام (تغيير رقم، تشفير، رياكشن...) مش كلام في الشات
+    if (SYSTEM_TYPES.has(type)) return;
     const allowedTypes = ['chat', 'text', 'extended_text', 'buttons_response',
                           'list_response', 'template_button_reply', ''];
-    const mediaLabels = { image: 'صورة', video: 'فيديو', document: 'مستند', sticker: 'ملصق', location: 'موقع', vcard: 'جهة اتصال' };
-    if (type && !allowedTypes.includes(type) && !mediaLabels[type]) return;
+    const mediaLabels = {
+      image: 'صورة', video: 'فيديو', ptv: 'فيديو قصير', document: 'مستند', sticker: 'ملصق', location: 'موقع',
+      vcard: 'جهة اتصال', multi_vcard: 'جهات اتصال', poll_creation: 'استطلاع', call_log: 'مكالمة',
+      list: 'رسالة تفاعلية', interactive: 'رسالة تفاعلية', buttons: 'رسالة تفاعلية', template: 'رسالة تفاعلية',
+      hsm: 'رسالة تفاعلية', native_flow: 'رسالة تفاعلية', product: 'منتج', order: 'طلب', payment: 'دفع',
+      groups_v4_invite: 'دعوة جروب', event_creation: 'دعوة لحدث', album: 'ألبوم صور'
+    };
 
     let body;
-    if (mediaLabels[type]) {
+    if (type && !allowedTypes.includes(type) && !mediaLabels[type]) {
+      // نوع جديد مش معروف: نسجله بدل ما يضيع من الشات
+      const text = model.get?.('body') ?? model.body ?? model.get?.('caption') ?? model.caption ?? '';
+      body = `[رسالة من نوع ${type}]${text && typeof text === 'string' && text.length < 4000 ? ` ${text}` : ''}`;
+    } else if (type === 'call_log') {
+      const video = model.get?.('isVideoCall') ?? model.isVideoCall;
+      const outcome = model.get?.('callOutcome') ?? model.callOutcome ?? '';
+      const secs = Number(model.get?.('callDuration') ?? model.callDuration) || 0;
+      body = `[مكالمة ${video ? 'فيديو' : 'صوتية'}${secs ? ` · ${Math.round(secs / 60) || 1} دقيقة` : ''}${/miss|reject/i.test(String(outcome)) ? ' · فايتة' : ''}]`;
+    } else if (type === 'poll_creation') {
+      const name = model.get?.('pollName') ?? model.pollName ?? '';
+      const options = (model.get?.('pollOptions') ?? model.pollOptions ?? []).map(o => o?.name).filter(Boolean);
+      body = `[استطلاع: ${name}${options.length ? ` (${options.join(' / ')})` : ''}]`;
+    } else if (mediaLabels[type]) {
       // الصور والمستندات مهمة في ملف الطالب (شهادات، جوازات...): نسجلها كنص وصفي مع الكابشن.
       const caption = model.get?.('caption') ?? model.caption ?? '';
       const fileName = type === 'document' ? (model.get?.('filename') ?? model.filename ?? '') : '';
-      body = `[${mediaLabels[type]}${fileName ? `: ${fileName}` : ''}]${caption ? ` ${caption}` : ''}`;
+      const extra = ['list', 'interactive', 'buttons', 'template', 'hsm', 'native_flow'].includes(type)
+        ? (model.get?.('body') ?? model.body ?? '') : '';
+      body = `[${mediaLabels[type]}${fileName ? `: ${fileName}` : ''}]${caption ? ` ${caption}` : ''}${extra && typeof extra === 'string' ? ` ${extra}` : ''}`;
     } else {
       body = model.get?.('body') ?? model.body ?? model.get?.('caption') ?? '';
     }
@@ -763,7 +840,7 @@ async function onMsgModel(model, options = {}) {
         chatId, timestampSeconds: tSec, sender: isOut ? 'sales' : 'customer',
         kind: 'text', content: String(body).trim()
       });
-      if (!dedup(messageId)) return;
+      if (!options.resync && !dedup(messageId)) return;
 
       const chat = model.get?.('chat')
                 ?? window.require?.('WAWebCollections')?.Chat?.get?.(chatId);
@@ -1000,6 +1077,98 @@ async function catchUpMissedMessages() {
   }
 }
 window.__whatsiCatchUp = hours => { catchUpSince = Math.floor(Date.now() / 1000) - Math.max(1, Number(hours) || 24) * 3600; scheduleCatchUp(500); };
+
+// ─── سحب شات واحد كامل من أوله (عند الطلب من الموقع أو في المراجعة اليومية) ─────
+// بيطلب من واتساب كل الرسايل الأقدم لحد أول رسالة، وبيبعت كل رسالة للحفظ (المكرر بيتجاهل في قاعدة البيانات).
+async function resyncChat(chat, { sinceSec = 0 } = {}) {
+  let loader;
+  try { loader = window.require('WAWebChatLoadMessages'); } catch (_) {}
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let loaded = 0, complete = false;
+  for (let round = 0; round < HISTORY_MAX_ROUNDS_PER_CHAT; round++) {
+    const msgs = chat.msgs;
+    const models = msgs?.getModelsArray?.() || [];
+    const oldest = models.length ? Number(safeModelValue(models[0], 't')) : Infinity;
+    if (msgs?.msgLoadState?.noEarlierMsgs) { complete = true; break; }
+    if (sinceSec && models.length && oldest < sinceSec) break;
+    if (models.length && oldest < historyCutoffSeconds) { complete = true; break; }
+    if (typeof loader?.loadEarlierMsgs !== 'function') break;
+    let batch;
+    try { batch = await loader.loadEarlierMsgs(chat, msgs); }
+    catch (error) { console.warn('[Whatsi] resync load failed:', error?.message || error); break; }
+    if (!batch || !batch.length) { complete = Boolean(chat.msgs?.msgLoadState?.noEarlierMsgs); break; }
+    loaded += batch.length;
+    await sleep(1500);
+  }
+  const all = (chat.msgs?.getModelsArray?.() || []).filter(m => !sinceSec || Number(safeModelValue(m, 't') || 0) >= sinceSec);
+  for (let i = 0; i < all.length; i += 25) {
+    await Promise.all(all.slice(i, i + 25).map(model => onMsgModel(model, { allowRemoteLookup: false, resync: true })));
+  }
+  const first = all.length ? Number(safeModelValue(all[0], 't')) : null;
+  return { loaded, checked: all.length, complete, firstAt: first ? new Date(first * 1000).toISOString() : null };
+}
+
+ipcRenderer.on('resync-chat-request', async (_e, { requestId, chatId }) => {
+  const reply = payload => ipcRenderer.send('resync-chat-response', { requestId, ...payload });
+  try {
+    const collections = window.require?.('WAWebCollections');
+    const ChatCollection = collections?.Chat || collections?.default?.Chat;
+    const chat = ChatCollection?.get?.(chatId);
+    if (!chat) return reply({ error: 'الشات ده مش موجود في واتساب الحساب ده (ممكن يكون اتمسح من الموبايل)' });
+    reply(await resyncChat(chat));
+  } catch (error) {
+    reply({ error: String(error?.message || error) });
+  }
+});
+
+// مراجعة يومية: كل شات اتكلم آخر 26 ساعة بنراجع رسايله من واتساب، والشات الجديد اللي عمره ما اتسحب كامل بنسحبه من أوله.
+// كده أي رسالة فاتت (اتفك تشفيرها متأخر، أو اتبعتت من الموبايل والبرنامج مقفول، أو نوع جديد) بتتسجل.
+const INTEGRITY_KEY = () => `__whatsiIntegrityAt:${accountId || 'account-default'}`;
+let integrityRunning = false;
+async function dailyIntegrityPass() {
+  if (integrityRunning || !collectionHooked || !accountId || historyBackfillRunning || catchUpRunning || !isWhatsAppConnected()) return;
+  try { if (Date.now() - Number(localStorage.getItem(INTEGRITY_KEY()) || 0) < 20 * 3600000) return; } catch (_) {}
+  const collections = window.require?.('WAWebCollections');
+  const ChatCollection = collections?.Chat || collections?.default?.Chat;
+  if (!ChatCollection) return;
+  integrityRunning = true;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const progressKey = `__whatsiHistoryChats:v2:${accountId}`;
+  let doneChats = new Set();
+  try { doneChats = new Set(JSON.parse(localStorage.getItem(progressKey) || '[]')); } catch (_) {}
+  const sinceSec = Math.floor(Date.now() / 1000) - 26 * 3600;
+  let chatsDone = 0, checked = 0;
+  try {
+    const chats = (ChatCollection.getModelsArray?.() || ChatCollection.models || [])
+      .filter(chat => !isNonCustomerChat(serializeWhatsAppId(safeModelValue(chat, 'id'))))
+      .filter(chat => Number(safeModelValue(chat, 't') || 0) >= sinceSec);
+    for (const chat of chats) {
+      const key = serializeWhatsAppId(safeModelValue(chat, 'id'));
+      const full = key && !doneChats.has(key);
+      const r = await resyncChat(chat, { sinceSec: full ? 0 : sinceSec });
+      if (full && r.complete) {
+        doneChats.add(key);
+        try { localStorage.setItem(progressKey, JSON.stringify([...doneChats])); } catch (_) {}
+      }
+      checked += r.checked;
+      chatsDone++;
+      await sleep(HISTORY_CHAT_DELAY_MS / 2);
+    }
+    try { localStorage.setItem(INTEGRITY_KEY(), String(Date.now())); } catch (_) {}
+    console.log(`[Whatsi] Daily integrity pass: ${chatsDone} chats, ${checked} messages checked.`);
+  } catch (error) {
+    console.error('[Whatsi] Integrity pass failed:', error?.message || error);
+  } finally {
+    integrityRunning = false;
+  }
+}
+// بنجرب كل نص ساعة، وبتشتغل فعلًا مرة كل يوم بالليل (بعد 11 م بتوقيت القاهرة) أو لو فات عليها أكتر من يوم ونص
+setInterval(() => {
+  const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', hourCycle: 'h23' }).format(new Date()));
+  let last = 0;
+  try { last = Number(localStorage.getItem(INTEGRITY_KEY()) || 0); } catch (_) {}
+  if (hour >= 23 || hour < 6 || Date.now() - last > 36 * 3600000) void dailyIntegrityPass();
+}, 30 * 60000);
 
 // ─── تنزيل فويس عن طريق واتساب ويب نفسه ─────────────────────────────────────
 // رابط التحميل المباشر بيخلص بعد فترة (HTTP 403). واتساب ويب يقدر يطلب من الموبايل يعيد

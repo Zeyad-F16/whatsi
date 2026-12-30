@@ -160,6 +160,12 @@ function isConcludingCustomerMessage(text) {
 
   if (closingPhrases.includes(clean)) return true;
 
+  // فويس أو ملف = محتاج رد دايمًا
+  if (/🎤|🎙|\[(?:voice|audio|صوت|فويس|ملف|صورة|image|document)/i.test(String(text))) return false;
+  // فيها سؤال أو طلب = مش ختام، حتى لو بدأت بـ "تمام" أو "طيب" أو "شكرا" (زي "تمام بكام" و"ماشي ابعتلي")
+  const asksNorm = clean.replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه');
+  if (/(?:^|\s)(?:بكام|كام|امتي|امتى|فين|منين|ازاي|ليه|ايه|اية|مين|هل|ابعت\S*|ابعتلي|ابعتيلي|ارسل\S*|عايز\S*|عاوز\S*|محتاج\S*|ممكن|السعر|سعر|الاسعار|التفاصيل|تفاصيل|المصاريف|الفلوس|الدفع|ادفع|احجز|الحجز|المنحه|الباقه|الباقات|الاوراق|ورق|الشروط|اكلم\S*|كلمني|كلميني|رن\S*|اتصل\S*|لسه|طب|بس|how|when|where|what|price|send)(?:\s|$)/i.test(asksNorm)) return false;
+
   // رسالة قصيرة فيها شكر/موافقة ومفيهاش سؤال = ختام، زي "اوكي شكرا ليك" أو "تمام 👍".
   const raw = String(text);
   if (!/[?؟]/.test(raw)) {

@@ -12,7 +12,6 @@ const { app, BrowserWindow, ipcMain, session, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { Queue, Worker, UnrecoverableError } = require('bullmq');
-const { formatCairoTime, formatCairoDateTime, getCairoDateRange, calculateBusinessSeconds, isConcludingCustomerMessage } = require('./timezone');
 
 // تحميل متغيرات البيئة من .env
 require('dotenv').config({ path: path.join(__dirname, '.env') });
@@ -45,7 +44,8 @@ console.log = (...args) => {
 // ===== إعدادات محرك Chromium لمنع رسائل الكاش غير المؤثرة في التيرمينال =====
 app.commandLine.appendSwitch('log-level', '3'); // إخفاء رسائل Chromium C++ الداخلية
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache'); // منع تضارب كاش الرسوميات
-app.commandLine.appendSwitch('ignore-certificate-errors');
+// فحص شهادات HTTPS شغال (قفله كان بيخلي جلسات واتساب عرضة للتجسس). للضرورة القصوى بس: WHATSI_IGNORE_CERT_ERRORS=1
+if (process.env.WHATSI_IGNORE_CERT_ERRORS === '1') app.commandLine.appendSwitch('ignore-certificate-errors');
 
 // قاعدة البيانات وGemini - يتم استيرادهم بعد جهوزية التطبيق
 let db;
@@ -59,7 +59,6 @@ let dailyReportTimer;
 let automaticReportsRunning = false;
 const automaticReportsCompleted = new Map();
 const automaticReportRetry = new Map();
-const reportGenerationLocks = new Map();
 
 
 let mainWindow;
@@ -82,47 +81,7 @@ function getGemini() {
 const webviewInfoMap = new Map(); // webContentsId -> { accountId, accountName }
 const captureHeartbeatState = new Map(); // accountId -> last preload capture-health snapshot
 
-function removeDuplicateActivitySection(report) {
-  if (typeof report !== 'string') return report;
-  let cleaned = report
-    .replace(/^#{1,6}\s*(?:ثانياً|ثانيًا)\s*[:：]\s*مؤشرات النشاط[^\r\n]*\r?\n[\s\S]*?(?=^#{1,6}\s*(?:ثالثاً|ثالثًا|رابعاً|رابعًا|خامساً|خامسًا)\s*[:：]|$(?![\s\S]))/gm, '')
-    .replace(/^(#{1,6}\s*)(?:ثالثاً|ثالثًا)(\s*[:：]\s*مراجعة تفصيلية)/gm, '$1ثانياً$2')
-    .replace(/^(#{1,6}\s*)(?:رابعاً|رابعًا)(\s*[:：]\s*إحصائيات الأداء)[^\r\n]*/gm, '$1ثالثاً: أنماط الاعتراضات وفرص التحسين')
-    .replace(/^(#{1,6}\s*)(?:ثالثاً|ثالثًا)(\s*[:：]\s*إحصائيات الأداء)[^\r\n]*/gm, '$1ثالثاً: أنماط الاعتراضات وفرص التحسين')
-    .replace(/^(#{1,6}\s*)(?:خامساً|خامسًا)(\s*[:：]\s*توصيات تدريبية)/gm, '$1رابعاً$2')
-    .replace(/^\s*[-*•]\s*(?:الفريق|عدد المحادثات|إجمالي المحادثات|عدد الرسائل|إجمالي الرسائل|الرسائل الصادرة|الرسائل الواردة|ليدات جديدة|ليدات|فولو أب)\s*[:：].*(?:\r?\n|$)/gm, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
 
-  // Older cached reports sometimes contain a heading followed by a generic,
-  // unfinished sentence. Remove that whole section instead of showing noise.
-  const heading = /^#{1,6}\s*[^\r\n]*أنماط\s+الاعتراضات[^\r\n]*\r?\n?/m.exec(cleaned);
-  if (heading) {
-    const start = heading.index;
-    const bodyStart = start + heading[0].length;
-    const nextHeading = /^#{1,6}\s+[^\r\n]+/gm;
-    nextHeading.lastIndex = bodyStart;
-    const next = nextHeading.exec(cleaned);
-    const end = next ? next.index : cleaned.length;
-    const body = cleaned.slice(bodyStart, end)
-      .replace(/^\s*[-*•]?\s*الاعتراضات\s*[:：]\s*(?:تركزت|تركّزت)\s*حول\s*[.،؛\-—]*\s*$/gim, '')
-      .replace(/^\s*[-*•]?\s*(?:لا توجد اعتراضات(?: واضحة| محددة)?|لم تظهر اعتراضات(?: واضحة| محددة)?)[.،؛\s]*$/gim, '')
-      .replace(/^\s*[-*_—–]{3,}\s*$/gm, '')
-      .trim();
-    if (!body) cleaned = `${cleaned.slice(0, start)}${cleaned.slice(end)}`.replace(/\n{3,}/g, '\n\n').trim();
-  }
-  return cleaned;
-}
-
-function hasUsefulReportAppendix(appendix) {
-  if (typeof appendix !== 'string') return false;
-  const meaningful = appendix
-    .replace(/^#{1,6}\s*[^\r\n]*$/gm, '')
-    .replace(/^\s*[-*_—–]{3,}\s*$/gm, '')
-    .replace(/^\s*[-*•]?\s*(?:الرسائل الجديدة لا تضيف ملاحظة تقييمية|لا توجد ملاحظة تقييمية|لا يوجد تغيير سلوكي(?: ذي دلالة)?)[.،؛\s]*$/gim, '')
-    .trim();
-  return meaningful.length > 0;
-}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -178,7 +137,11 @@ async function publishPendingAudioJobs() {
     for (const job of await db.pendingAudioJobs()) {
       const existing = await audioQueue.getJob(job.job_id);
       if (existing) {
-        if (await existing.getState() === 'failed') await existing.retry('failed', { resetAttemptsMade: true });
+        if (await existing.getState() === 'failed') {
+          // بيانات جديدة لو المدير طلب إعادة التفريغ من الموقع
+          await existing.updateData(job.payload).catch(() => {});
+          await existing.retry('failed', { resetAttemptsMade: true });
+        }
       } else {
         await audioQueue.add('download-transcribe-audio', job.payload, {
           jobId: job.job_id, attempts: 6,
@@ -239,8 +202,86 @@ async function initializeServices() {
 /**
  * يستقبل رسالة واتساب ملتقطة من الـ preload script ويحفظها في PostgreSQL.
  */
+// ─── طابور إعادة الحفظ: لو الحفظ في القاعدة فشل (ضغط أو انقطاع) الرسالة متضيعش ─────────
+// الرسايل اللي فشل حفظها بتتكتب في ملف على الجهاز وبتتعاد كل 15 ثانية، حتى بعد إعادة تشغيل البرنامج.
+const PENDING_SAVES_FILE = path.join(app.getPath('userData'), 'pending-saves.json');
+const FAILED_SAVES_FILE = path.join(app.getPath('userData'), 'failed-saves.jsonl');
+const PENDING_MAX_TRIES = 5760; // يوم كامل من المحاولات كل 15 ثانية
+let pendingSaves = [];
+try { pendingSaves = JSON.parse(fs.readFileSync(PENDING_SAVES_FILE, 'utf-8')) || []; } catch (_) { pendingSaves = []; }
+if (pendingSaves.length) console.log(`[Main] ${pendingSaves.length} captured items waiting to be saved again.`);
+function persistPendingSaves() {
+  try {
+    if (pendingSaves.length) fs.writeFileSync(PENDING_SAVES_FILE, JSON.stringify(pendingSaves));
+    else if (fs.existsSync(PENDING_SAVES_FILE)) fs.unlinkSync(PENDING_SAVES_FILE);
+  } catch (err) { console.error('[Main] Could not write pending saves file:', err.message); }
+}
+function queueFailedSave(kind, data, err) {
+  pendingSaves.push({ kind, data, tries: 0, firstError: String(err && err.message || err), at: Date.now() });
+  persistPendingSaves();
+  console.warn(`[Main] ${kind} save failed, queued for retry (${pendingSaves.length} waiting):`, err && err.message);
+}
+function saveCaptured(kind, data) {
+  if (kind === 'change') return saveMessageChange(data);
+  return kind === 'audio' ? db.captureAudio(data) : db.saveMessage(data);
+}
+// رسالة اتمسحت أو اتعدلت: النص الأصلي بيفضل متسجل، وبنسجل التغيير. لو السيلز مسح رسالة → تنبيه للمدير.
+async function saveMessageChange(data) {
+  const row = await db.recordMessageChange(data);
+  if (row && row.sender === 'sales') {
+    const verb = data.kind === 'deleted' ? 'مسح' : 'عدّل';
+    const student = row.customerName || 'طالب';
+    await db.createManagerAlert({
+      kind: data.kind === 'deleted' ? 'sales_deleted' : 'sales_edited',
+      accountId: data.accountId, accountName: row.accountName || data.accountName || '', chatId: row.chat_id,
+      dedupeKey: `${data.kind}:${data.accountId}:${data.messageId}:${row.new_text || ''}`,
+      title: `🗑️ ${row.accountName || data.accountName || 'السيلز'} ${verb} رسالة في شات ${student}`,
+      detail: data.kind === 'deleted'
+        ? `الرسالة اللي اتمسحت: «${String(row.old_text || '(مكانتش متسجلة)').slice(0, 300)}»`
+        : `كانت: «${String(row.old_text || '').slice(0, 200)}» وبقت: «${String(row.new_text || '').slice(0, 200)}»`
+    });
+  }
+  return row ? row.id : true;
+}
+let retryingSaves = false;
+async function retryPendingSaves() {
+  if (retryingSaves || !db || !pendingSaves.length) return;
+  retryingSaves = true;
+  let saved = 0;
+  try {
+    const batch = pendingSaves.splice(0, 200);
+    const keep = [];
+    for (let i = 0; i < batch.length; i++) {
+      const item = batch[i];
+      try {
+        await saveCaptured(item.kind, item.data);
+        saved++;
+      } catch (err) {
+        item.tries++;
+        item.lastError = String(err && err.message || err);
+        if (item.tries >= PENDING_MAX_TRIES) {
+          try { fs.appendFileSync(FAILED_SAVES_FILE, JSON.stringify(item) + '\n'); } catch (_) {}
+          console.error('[Main] Gave up saving item after a day of retries; written to failed-saves.jsonl');
+        } else keep.push(item);
+        // القاعدة لسه واقعة: نوقف الجولة دي ونرجع الباقي زي ما هو
+        if (i < batch.length - 1 && /connect|timeout|ECONN|pool|closed|terminat/i.test(item.lastError)) { keep.push(...batch.slice(i + 1)); break; }
+      }
+    }
+    pendingSaves = keep.concat(pendingSaves);
+    persistPendingSaves();
+    if (saved) {
+      console.log(`[Main] Re-saved ${saved} queued items (${pendingSaves.length} still waiting).`);
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('message-count-updated');
+      publishPendingAudioJobs().catch(() => {});
+    }
+  } finally {
+    retryingSaves = false;
+  }
+}
+setInterval(() => { retryPendingSaves().catch(err => console.error('[Main] retryPendingSaves:', err.message)); }, 15000);
+
 ipcMain.on('new-message-captured', async (event, messageData) => {
-  if (!db) return;
+  if (!db) { queueFailedSave('message', messageData, 'database not ready yet'); return; }
 
   console.log(`[Main] ← new-message-captured from: ${messageData.accountName} | customer: ${messageData.customerName} | sender: ${messageData.sender} | text: "${(messageData.text||'').substring(0,60)}"`);
   
@@ -258,7 +299,18 @@ ipcMain.on('new-message-captured', async (event, messageData) => {
       console.log(`[Main] Message ignored as duplicate or outside retention [${messageData.accountName}] ${messageData.sender} at ${messageData.timestamp}.`);
     }
   } catch (err) {
-    console.error('[Main] Error saving message:', err);
+    queueFailedSave('message', messageData, err);
+  }
+});
+
+ipcMain.on('message-changed', async (_event, data = {}) => {
+  if (!data || typeof data.messageId !== 'string' || !['deleted', 'edited'].includes(data.kind)) return;
+  if (!db) { queueFailedSave('change', data, 'database not ready yet'); return; }
+  try {
+    await saveMessageChange(data);
+    console.log(`[Main] message ${data.kind} [${data.accountName}] ${data.messageId}`);
+  } catch (err) {
+    queueFailedSave('change', data, err);
   }
 });
 
@@ -288,8 +340,19 @@ ipcMain.on('chat-unread-updated', async (_event, data = {}) => {
 /**
  * نبضة حياة من الـ preload script.
  */
+const lastUptimeBucket = new Map();
 ipcMain.on('preload-heartbeat', (event, data) => {
   if (!data || !data.accountId) return;
+  if (data.connected && db && typeof db.recordAccountUptime === 'function') {
+    const bucket = Math.floor(Date.now() / 300000);
+    if (lastUptimeBucket.get(data.accountId) !== bucket) {
+      lastUptimeBucket.set(data.accountId, bucket);
+      db.recordAccountUptime(data.accountId).catch(err => {
+        lastUptimeBucket.delete(data.accountId);
+        console.warn('[Main] Could not record uptime:', err.message);
+      });
+    }
+  }
 
   const key = String(data.accountId);
   const snapshot = {
@@ -411,14 +474,79 @@ function fetchAudioThroughWhatsApp(accountId, messageId) {
   });
 }
 
+// ─── سحب شات كامل من واتساب لما الموقع يطلبه ──────────────────────────────────
+const pendingResyncs = new Map();
+let resyncSeq = 0;
+ipcMain.on('resync-chat-response', (_event, data = {}) => {
+  const pending = pendingResyncs.get(data.requestId);
+  if (!pending) return;
+  pendingResyncs.delete(data.requestId);
+  clearTimeout(pending.timer);
+  if (data.error) pending.reject(new Error(data.error));
+  else pending.resolve(data);
+});
+function webContentsForAccount(accountId) {
+  const { webContents } = require('electron');
+  for (const [wcId, info] of webviewInfoMap) {
+    if (info.accountId === accountId) {
+      const wc = webContents.fromId(wcId);
+      if (wc && !wc.isDestroyed()) return wc;
+    }
+  }
+  return null;
+}
+function resyncChatThroughWhatsApp(accountId, chatId) {
+  const target = webContentsForAccount(accountId);
+  if (!target) return Promise.reject(new Error('حساب الواتساب ده مش مفتوح في التطبيق'));
+  const requestId = `rs-${++resyncSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pendingResyncs.delete(requestId); reject(new Error('واتساب ما خلصش سحب الشات في 10 دقايق')); }, 10 * 60000);
+    pendingResyncs.set(requestId, { resolve, reject, timer });
+    target.send('resync-chat-request', { requestId, chatId });
+  });
+}
+let chatSyncBusy = false;
+async function processChatSyncRequests() {
+  if (chatSyncBusy || !db) return;
+  const openAccounts = [...new Set([...webviewInfoMap.values()].map(i => i.accountId).filter(Boolean))];
+  if (!openAccounts.length) return;
+  chatSyncBusy = true;
+  try {
+    const requests = await db.takeChatSyncRequests(openAccounts);
+    for (const r of requests) {
+      try {
+        const result = await resyncChatThroughWhatsApp(r.account_id, r.chat_id);
+        // نستنى الحفظ يخلص قبل ما نقول للموقع إن الشات جاهز
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        await db.finishChatSync(r.id, { result });
+        console.log(`[Main] Chat resync ${r.chat_id}: ${result.checked} messages checked, complete=${result.complete}`);
+      } catch (err) {
+        await db.finishChatSync(r.id, { error: err.message }).catch(() => {});
+        console.warn(`[Main] Chat resync failed ${r.chat_id}:`, err.message);
+      }
+    }
+  } catch (err) {
+    console.warn('[Main] processChatSyncRequests:', err.message);
+  } finally {
+    chatSyncBusy = false;
+  }
+}
+setInterval(() => { processChatSyncRequests(); }, 10000);
+
 ipcMain.on('capture-error', (_event, data = {}) => {
   console.error(`[Capture] ${data.kind || 'message'} capture failed in ${data.accountId || '?'}:`, data.error || '');
 });
 
 ipcMain.on('new-audio-captured', async (_event, data) => {
-  if (!db) return;
+  if (!db) { queueFailedSave('audio', data, 'database not ready yet'); return; }
+  let result;
   try {
-    const result = await db.captureAudio(data);
+    result = await db.captureAudio(data);
+  } catch (err) {
+    queueFailedSave('audio', data, err);
+    return;
+  }
+  try {
     await publishPendingAudioJobs();
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('message-count-updated');
@@ -465,6 +593,14 @@ async function processAudioJob(job) {
   } else if (!filePath && data.buffer && Array.isArray(data.buffer) && data.buffer.length > 100) {
     filePath = path.join(AUDIO_DIR, 'audio_' + data.audioId + '.ogg');
     fs.writeFileSync(filePath, Buffer.from(data.buffer));
+    await db.updateAudioFilePath(data.audioId, filePath);
+  }
+  // إعادة تفريغ طلبها المدير ومفيش رابط تحميل محفوظ: نخلي واتساب ويب يجيب الفويس من الرسالة نفسها
+  if (!filePath && data.manualRetry && existingRecord.message_id) {
+    const decrypted = await fetchAudioThroughWhatsApp(existingRecord.account_id || data.accountId, existingRecord.message_id);
+    if (!decrypted || decrypted.length <= 100) throw new Error('Downloaded audio is empty or invalid');
+    filePath = path.join(AUDIO_DIR, 'audio_' + data.audioId + '.ogg');
+    fs.writeFileSync(filePath, decrypted);
     await db.updateAudioFilePath(data.audioId, filePath);
   }
   if (!filePath) {
@@ -632,429 +768,30 @@ ipcMain.handle('get-today-stats', async (event, { accountId, date, period } = {}
   return await db.getTodayStats(date || null, accountId || null, period || 'today');
 });
 
-function buildAudioSummary(audioRows) {
-  if (!audioRows.length) return null;
-  const lines = audioRows.map((audio, index) => {
-    const sender = audio.sender === 'sales' ? `💼 السيلز (${audio.account_name})` : `👤 العميل (${audio.customer_name})`;
-    const formattedPhone = db.formatPhoneNumber(audio.customer_phone || '');
-    const student = formattedPhone ? `رقم واتساب الطالب: ${formattedPhone}` : `رقم واتساب الطالب غير متاح؛ معرّف الشات: ${audio.chat_id || 'غير متاح'}`;
-    const duration = audio.duration_sec ? ` مدة ${audio.duration_sec} ثانية` : '';
-    const time = audio.display_time || formatCairoTime(new Date(audio.timestamp));
-    if (audio.transcript) {
-      const evidence = getAudioClassification(audio.transcript, audio.tone_analysis);
-      const tone = evidence.tone ? ` | نبرة الصوت: ${evidence.tone}` : '';
-      return `[${time}] 🎤 رسالة صوتية ${index + 1} — ${sender} | ${student}${duration}\nتصنيف المحتوى: ${evidence.label}${evidence.reason ? ` (${evidence.reason})` : ''}\nالتفريغ: "${audio.transcript}"${tone}`;
-    }
-    if (new Date(audio.timestamp).getTime() < audioTimestampCutoff * 1000) {
-      return `[${time}] 🎤 رسالة صوتية ${index + 1} — ${sender} | ${student}${duration}\nℹ️ تم تجاوز تفريغها لأنها أقدم من حد بدء التطبيق لتجنب إعادة إرسالها إلى Gemini`;
-    }
-    return `[${time}] 🎤 رسالة صوتية ${index + 1} — ${sender} | ${student}${duration}\n⚠️ لم يتمكن النظام من جلب ملف الصوت لتفريغه`;
-  });
-  return `═══ الرسائل الصوتية المسجلة: ${audioRows.length} رسالة ═══\n${lines.join('\n\n')}`;
-}
 
-function getAudioClassification(transcript = '', toneValue = '') {
-  const tone = String(toneValue || '');
-  const toneWithoutClassification = tone.replace(/(?:\r?\n)?تصنيف المحتوى\s*[:：]\s*(?:مسيء|غير مسيء|غير محسوم)/ig, '').trim();
-  const transcriptText = String(transcript || '');
-
-  // Check the actual transcript before trusting a stored model label: older
-  // transcriptions may have been saved as "unclassified" or mislabeled.
-  const targetedViolencePattern = /(?:(?:أنا\s+)?(?:عايز|عاوزه|عاوز|أريد|اريد|نفسي)\s+(?:أن\s+)?(?:أموت|اموت|أقتل|اقتل|هقتل|سأقتل|أذبح|اذبح)\s+(?:ال)?(?:طلبة|طلاب|ناس|شخص|العميل|السيلز|الموظف|المدرس|المدرسين|الناس|فلان)|(?:هقتل|هأقتل|سأقتل|سوف\s+أقتل|أذبح|اذبح)\s+(?:ال)?(?:طلبة|طلاب|ناس|شخص|العميل|السيلز|الموظف|المدرس|المدرسين|الناس|فلان))/iu;
-  if (targetedViolencePattern.test(transcriptText)) {
-    return { label: 'محتوى عنيف موجّه — يحتاج مراجعة', abusive: true, tone: toneWithoutClassification, reason: 'يتضمن التفريغ عبارة مباشرة عن قتل/إيذاء أشخاص؛ هذا تنبيه آلي لمراجعة التسجيل والسياق، وليس حكمًا على جدية التهديد.' };
-  }
-
-  // Legacy recordings predate the explicit classification. Only flag clear,
-  // directed insults or profanity; an angry tone by itself is not abuse.
-  const insultPattern = /(?:يا\s+(?:غبي|حمار|كلب|حيوان|حقير|وسخ|قذر|زبالة|متخلف|أحمق|كذاب)|(?:ابن|بنت)\s+الكلب|يلعن(?:ك|كم)?|شرموط|كس(?:م|ختك|اختك)|fuck\s+you|you\s+are\s+(?:an?\s+)?(?:idiot|stupid|bitch|bastard))/iu;
-  if (insultPattern.test(transcriptText)) {
-    return { label: 'مسيء — يحتاج مراجعة', abusive: true, tone: toneWithoutClassification, reason: 'رصد النظام لفظًا مهينًا واضحًا في التفريغ؛ راجع التسجيل والسياق.' };
-  }
-
-  const stored = tone.match(/تصنيف المحتوى\s*[:：]\s*(مسيء|غير مسيء|غير محسوم)/i);
-  if (stored) {
-    const label = stored[1] === 'مسيء' ? 'مسيء' : stored[1] === 'غير مسيء' ? 'غير مسيء' : 'غير محسوم';
-    return { label, abusive: label === 'مسيء', tone: toneWithoutClassification, reason: '' };
-  }
-  return { label: 'غير مصنّف', abusive: false, tone: toneWithoutClassification, reason: 'هذا التسجيل لم يُصنّف وقت تفريغه.' };
-}
 
 // Keep a verbatim, database-backed copy for the report UI. Gemini may discuss
 // the audio, but must never be the source of the transcript/tone shown here.
-function buildAudioEvidence(audioRows) {
-  return audioRows.map(audio => {
-    const classification = getAudioClassification(audio.transcript, audio.tone_analysis);
-    return ({
-    id: String(audio.id),
-    time: audio.display_time || audio.timestamp || '',
-    timestamp: audio.timestamp || '',
-    sender: audio.sender || '',
-    accountName: audio.account_name || '',
-    customerName: audio.customer_name || '',
-    customerPhone: db.formatPhoneNumber(audio.customer_phone || '') || '',
-    chatId: audio.chat_id || '',
-    durationSec: audio.duration_sec,
-    transcript: audio.transcript == null ? '' : String(audio.transcript),
-    tone: classification.tone,
-    abuseLabel: classification.label,
-    abusive: classification.abusive,
-    abuseReason: classification.reason
-    });
-  });
-}
 
-function buildCurrentMessageTimes(messages, audioRows) {
-  const byAccount = new Map();
-  const events = [
-    ...messages.map(row => ({ ...row, kind: 'نصية' })),
-    ...audioRows.map(row => ({ ...row, kind: 'صوتية' }))
-  ];
-  for (const row of events) {
-    const milliseconds = new Date(row.timestamp).getTime();
-    if (!Number.isFinite(milliseconds)) continue;
-    const accountId = row.account_id || 'unknown';
-    if (!byAccount.has(accountId)) byAccount.set(accountId, { accountId, accountName: row.account_name || 'غير معروف', events: [] });
-    const time = row.display_time || formatCairoTime(new Date(milliseconds));
-    byAccount.get(accountId).events.push({ milliseconds, time, kind: row.kind, sender: row.sender });
-  }
-  return Object.fromEntries([...byAccount].map(([accountId, account]) => {
-    account.events.sort((a, b) => a.milliseconds - b.milliseconds);
-    const first = account.events[0] || null;
-    const last = account.events.at(-1) || null;
-    const lastSales = [...account.events].reverse().find(event => event.sender === 'sales') || null;
-    const lastCustomer = [...account.events].reverse().find(event => event.sender === 'customer') || null;
-    const summary = event => event ? { time: event.time, kind: event.kind } : null;
-    return [accountId, { accountId, accountName: account.accountName, first: summary(first), last: summary(last),
-      lastSales: summary(lastSales), lastCustomer: summary(lastCustomer) }];
-  }));
-}
 
-function buildResponseMetrics(messages, audioRows, { periodStart, periodEnd, now = Date.now(), observationHours = 48, schedules = new Map() }) {
-  const events = [
-    ...messages.map(row => ({ ...row, source: 'text' })),
-    ...audioRows.map(row => ({ ...row, source: 'audio' }))
-  ].map(row => ({ ...row, milliseconds: new Date(row.timestamp).getTime() }))
-    .filter(row => Number.isFinite(row.milliseconds) && ['sales', 'customer'].includes(row.sender));
-  const chatKey = row => {
-    const chatId = String(row.chat_id || '').trim().replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '');
-    return `${row.account_id || 'unknown'}\u0000${chatId || row.customer_phone || row.customer_name || 'unknown'}`;
-  };
-  const conversations = new Map();
-  for (const event of events) {
-    const key = chatKey(event);
-    if (!conversations.has(key)) conversations.set(key, { accountId: event.account_id || 'unknown', accountName: event.account_name || 'غير معروف', events: [] });
-    conversations.get(key).events.push(event);
-  }
 
-  const stats = new Map();
-  const ensure = (accountId, accountName) => {
-    if (!stats.has(accountId)) stats.set(accountId, { accountId, accountName, firstReplies: [], repeatReplies: [], pending: [] });
-    return stats.get(accountId);
-  };
-  const isInPeriod = timestamp => timestamp >= periodStart && timestamp < periodEnd;
-  for (const conversation of conversations.values()) {
-    const account = ensure(conversation.accountId, conversation.accountName);
-    const accountSchedule = schedules.get(conversation.accountId) || { enabled: false };
-    conversation.events.sort((a, b) => a.milliseconds - b.milliseconds);
-    let waitingSince = null;
-    let pendingStartIsLowerBound = false;
-    let answeredTurnsInPeriod = 0;
-    for (const event of conversation.events) {
-      if (event.sender === 'customer') {
-        if (waitingSince === null) {
-          waitingSince = event.milliseconds;
-          pendingStartIsLowerBound = conversation.events[0] === event;
-        }
-      } else if (waitingSince !== null) {
-        // حساب مدة الرد خلال ساعات العمل المخصصة لهذا الحساب
-        const seconds = calculateBusinessSeconds(waitingSince, event.milliseconds, accountSchedule);
-        if (isInPeriod(waitingSince) && event.milliseconds <= periodEnd) {
-          const entry = { seconds, accountId: conversation.accountId };
-          (answeredTurnsInPeriod++ === 0 ? account.firstReplies : account.repeatReplies).push(entry);
-        }
-        waitingSince = null;
-        pendingStartIsLowerBound = false;
-      }
-    }
-    if (waitingSince !== null && conversation.events.at(-1)?.sender === 'customer') {
-      const lastMsg = conversation.events.at(-1);
-      // إذا كانت آخر رسالة مجرد تحية/شكر ختامي فلا تحسب كدور انتظار معلق
-      if (!isConcludingCustomerMessage(lastMsg.text)) {
-        const waitSeconds = calculateBusinessSeconds(waitingSince, now, accountSchedule);
-        account.pending.push({ seconds: waitSeconds, lowerBound: pendingStartIsLowerBound });
-      }
-    }
-  }
 
-  const summarize = values => {
-    const seconds = values.map(item => item.seconds).filter(value => Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
-    const median = seconds.length === 0 ? null : seconds.length % 2
-      ? seconds[Math.floor(seconds.length / 2)]
-      : Math.round((seconds[seconds.length / 2 - 1] + seconds[seconds.length / 2]) / 2);
-    return { count: seconds.length, averageSeconds: seconds.length ? Math.round(seconds.reduce((sum, value) => sum + value, 0) / seconds.length) : null,
-      medianSeconds: median, maximumSeconds: seconds.length ? seconds.at(-1) : null };
-  };
-  const serialize = account => {
-    const oldest = account.pending.reduce((result, item) => !result || item.seconds > result.seconds ? item : result, null);
-    return { accountId: account.accountId, accountName: account.accountName,
-      firstReply: summarize(account.firstReplies), repeatedReplies: summarize(account.repeatReplies),
-      pendingSalesReplyCount: account.pending.length,
-      oldestPendingSeconds: oldest?.seconds ?? null, oldestPendingIsLowerBound: Boolean(oldest?.lowerBound) };
-  };
-  const perAccount = Object.fromEntries([...stats].map(([id, account]) => [id, serialize(account)]));
-  const all = { accountId: '__all__', accountName: 'الإجمالي', firstReplies: [], repeatReplies: [], pending: [] };
-  for (const account of stats.values()) {
-    all.firstReplies.push(...account.firstReplies);
-    all.repeatReplies.push(...account.repeatReplies);
-    all.pending.push(...account.pending);
-  }
-  return { observationHours, perAccount, total: serialize(all) };
-}
-
-function buildEvidenceByAccount(dateStats, messages, audioRows) {
-  const chatsByAccount = new Map();
-  for (const row of [...messages, ...audioRows]) {
-    if (!['sales', 'customer'].includes(row.sender)) continue;
-    const id = row.account_id || 'unknown';
-    const chatId = String(row.chat_id || '').trim().replace(/@(c\.us|s\.whatsapp.net|lid)$/i, '');
-    const key = chatId || row.customer_phone || row.customer_name || 'unknown';
-    if (!chatsByAccount.has(id)) chatsByAccount.set(id, new Map());
-    if (!chatsByAccount.get(id).has(key)) chatsByAccount.get(id).set(key, { sales: 0, customer: 0 });
-    chatsByAccount.get(id).get(key)[row.sender]++;
-  }
-  const perAccount = {};
-  for (const [accountId, row] of Object.entries(dateStats.perAccount || {})) {
-    const chats = chatsByAccount.get(accountId) || new Map();
-    const shortChats = [...chats.values()].filter(chat => chat.sales + chat.customer < 4 || !chat.sales || !chat.customer).length;
-    const sufficient = Number(row.chats) >= 3 && Number(row.salesMessages) >= 10 && Number(row.customerMessages) >= 5;
-    perAccount[accountId] = { accountId, accountName: row.accountName, status: sufficient ? 'sufficient' : 'insufficient',
-      chats: Number(row.chats) || 0, salesMessages: Number(row.salesMessages) || 0, customerMessages: Number(row.customerMessages) || 0,
-      shortChats, minimum: { chats: 3, salesMessages: 10, customerMessages: 5 },
-      note: sufficient
-        ? `${shortChats} محادثة قصيرة أو أحادية الطرف لا تكفي وحدها لاستنتاج سلوك؛ التقييم العام يستند إلى عينة الحساب كاملة.`
-        : `دليل غير كافٍ لدرجة يومية موثوقة: يلزم 3 محادثات و10 رسائل سيلز و5 رسائل عملاء على الأقل. المتاح: ${row.chats} محادثة، ${row.salesMessages} رسالة سيلز، ${row.customerMessages} رسالة عميل.` };
-  }
-  return perAccount;
-}
-
-function applyEvidenceGate(reportText, scores, evidenceByAccount) {
-  const normalized = (scores || []).map(score => {
-    const evidence = evidenceByAccount[score.accountId];
-    if (!evidence || evidence.status === 'insufficient') {
-      return { ...score, overallScore: 0, evidenceStatus: 'insufficient', evidenceNote: evidence?.note || 'دليل غير كافٍ' };
-    }
-    return { ...score, evidenceStatus: 'sufficient', evidenceNote: evidence.note };
-  });
-  const insufficientNames = Object.values(evidenceByAccount).filter(row => row.status === 'insufficient').map(row => row.accountName);
-  let text = reportText;
-  for (const name of insufficientNames) {
-    const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const namePattern = new RegExp(`(^#{1,6}[^\\n]*${escaped}[^\\n]*\\n[\\s\\S]{0,500}?)(?:الدرجة الإجمالية|الدرجة الكلية|الدرجة)\\s*[:：]?\\s*\\d+\\s*\\/?\\s*100`, 'm');
-    text = text.replace(namePattern, `$1**التقييم: دليل غير كافٍ**`);
-  }
-  return { report: text, scores: normalized };
-}
 
 /** Generate a report once, then send only new/changed message events to Gemini. */
-async function generateDailyReportInternal({ accountId, period, allowEmpty = false } = {}) {
-  if (!db) return { success: false, error: 'قاعدة البيانات غير متاحة' };
-  period = ['today', 'yesterday', 'last48h', 'last7days'].includes(period) ? period : 'today';
-  const cairoToday = db.getLocalDateString();
-  const selectedDate = period === 'yesterday' ? shiftDateByDays(cairoToday, -1) : cairoToday;
-  const reportDate = period === 'today'
-    ? selectedDate.split('-').reverse().join('/')
-    : period === 'yesterday'
-      ? `أمس (${selectedDate.split('-').reverse().join('/')})`
-      : period === 'last7days'
-        ? `آخر 7 أيام حتى ${formatCairoDateTime()}`
-        : `آخر 48 ساعة حتى ${formatCairoDateTime()}`;
-  const cutoffDate = db.getLocalDateString(new Date(Date.now() - DATA_RETENTION_MS));
-  const cacheableDate = selectedDate > cutoffDate;
-  const sourceVersion = await db.getDailyReportRevision(accountId || null, selectedDate, period);
-  let cached = cacheableDate
-    ? await db.getCachedDailyReport(accountId || null, selectedDate, sourceVersion, period, true, true)
-    : null;
 
-  const metricsPeriod = ['last7days', 'last48h'].includes(period) ? period : 'last48h';
-  const [messages, audioRows, dateStats, contacts, recentMessages, recentAudioRows] = await Promise.all([
-    db.getTodayMessages(accountId || null, selectedDate, period),
-    db.getAudioMessages(accountId || null, selectedDate, period),
-    db.getTodayStats(selectedDate, accountId || null, period),
-    db.getLeadFollowupContacts(accountId || null, selectedDate, period),
-    db.getTodayMessages(accountId || null, null, metricsPeriod),
-    db.getAudioMessages(accountId || null, null, metricsPeriod)
-  ]);
-  const now = Date.now();
-  const [periodStartIso, periodEndIso] = period === 'last7days'
-    ? [new Date(now - db.LAST7_MS).toISOString(), new Date(now).toISOString()]
-    : period === 'last48h'
-      ? [new Date(now - 48 * 60 * 60 * 1000).toISOString(), new Date(now).toISOString()]
-      : getCairoDateRange(selectedDate);
-  const periodStart = Date.parse(periodStartIso);
-  const periodEnd = Math.min(Date.parse(periodEndIso), now);
-  const observationHours = period === 'last7days' ? Math.round(db.LAST7_MS / 3600000) : period === 'last48h' ? 48 : 24;
-  const schedules = getAccountScheduleMap();
-  const excludedPhones = getExcludedPhonesNormalized();
-  const isExcluded = row => {
-    if (!excludedPhones.size) return false;
-    const pDigits = String(row.customer_phone || '').replace(/\D/g, '');
-    if (pDigits && excludedPhones.has(pDigits)) return true;
-    const cDigits = String(row.chat_id || '').split('@')[0].replace(/\D/g, '');
-    if (cDigits && excludedPhones.has(cDigits)) return true;
-    return false;
-  };
-
-  const validMessages = messages.filter(m => !isExcluded(m));
-  const validAudioRows = audioRows.filter(a => !isExcluded(a));
-  const validRecentMessages = recentMessages.filter(m => !isExcluded(m));
-  const validRecentAudioRows = recentAudioRows.filter(a => !isExcluded(a));
-
-  const responseMetrics = buildResponseMetrics(validRecentMessages, validRecentAudioRows, {
-    periodStart, periodEnd, now, observationHours, schedules
-  });
-  const evidenceByAccount = buildEvidenceByAccount(dateStats, validMessages, validAudioRows);
-  const manifest = db.buildReportInputManifest(validMessages, validAudioRows);
-  // If a report from the previous format matches the exact same database
-  // revision, adopt it without paying for a second full analysis. Otherwise
-  // its coverage is unknown, so build a fresh report instead of guessing.
-  if (cached && !cached.processedManifest) {
-    if (cached._cacheSourceVersion === sourceVersion) {
-      cached.processedManifest = manifest;
-      delete cached._cacheSourceVersion;
-      delete cached._cachePromptVersion;
-      if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, cached, period);
-    } else {
-      cached = null;
-    }
+// التقرير اليومي: نفس كود الموقع (report-service) — مبني من تقييم الشاتات، من غير طلب Gemini منفصل.
+let reportService = null;
+function getReportService() {
+  if (!reportService) {
+    reportService = require('./report-service');
+    reportService.setUserDataPath(app.getPath('userData'));
   }
-  if (cached) {
-    delete cached._cacheSourceVersion;
-    delete cached._cachePromptVersion;
-    cached.report = removeDuplicateActivitySection(cached.report);
-  }
-  if (cached?.noActivity && (messages.length > 0 || audioRows.length > 0)) cached = null;
-  if (!cached && messages.length === 0 && audioRows.length === 0 && !allowEmpty) {
-    return { success: false, error: 'لا توجد رسائل محفوظة لهذه الفترة. تأكد من أن التطبيق كان يعمل والتقط الرسائل.' };
-  }
-  const oldManifest = cached && cached.processedManifest || { text: {}, audio: {} };
-  const oldTextManifest = oldManifest.text || {};
-  const oldAudioManifest = oldManifest.audio || {};
-  const newMessages = validMessages.filter(row => oldTextManifest[String(row.id)] !== manifest.text[String(row.id)]);
-  const newAudioRows = validAudioRows.filter(row => oldAudioManifest[String(row.id)] !== manifest.audio[String(row.id)]);
-  const hasNewInputs = newMessages.length > 0 || newAudioRows.length > 0;
-  const messageTimesByAccount = buildCurrentMessageTimes(messages, audioRows);
-  const currentStats = {
-    accounts: dateStats.accounts, chats: dateStats.chats, total_messages: dateStats.total_messages,
-    sales_messages: dateStats.sales_messages, customer_messages: dateStats.customer_messages,
-    leadCount: contacts.leadCount, followupCount: contacts.followupCount, perAccount: dateStats.perAccount,
-    messageTimesByAccount, responseMetrics, evidenceByAccount, period, calculatedAt: new Date().toISOString()
-  };
-
-  if (!cached && messages.length === 0 && audioRows.length === 0 && allowEmpty) {
-    const report = {
-      success: true, period, date: selectedDate, stats: reportStatsForEmpty(dateStats, contacts),
-      currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
-      report: `# تقرير أداء المبيعات — ${reportDate}\n\nلا توجد رسائل أو تسجيلات محفوظة لهذا الحساب خلال هذا اليوم؛ لذلك لا تتوفر أدلة لتقييم الأداء.`,
-      scores: [], monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-      audioEvidence: [], processedManifest: manifest, cached: false, noActivity: true
-    };
-    if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
-    return report;
-  }
-
-  if (cached && !hasNewInputs) {
-    const gated = applyEvidenceGate(cached.report, cached.scores, evidenceByAccount);
-    return { ...cached, report: gated.report, scores: gated.scores, date: selectedDate, period, currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
-      monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-      audioEvidence: buildAudioEvidence(audioRows), cached: true, noNewMessages: true };
-  }
-
-  getGemini();
-  const fullText = cached ? null : await db.formatMessagesForGemini(accountId || null, selectedDate, period, validMessages, validMessages);
-  const deltaText = cached
-    ? await db.formatMessagesForGemini(accountId || null, selectedDate, period, newMessages, validMessages)
-    : fullText;
-  const textActivity = cached ? (dateStats.perAccount || {}) : (fullText.stats.perAccount || {});
-  const reportStats = { ...dateStats, textActivityByAccount: textActivity,
-    messageTimesByAccount, responseMetrics, evidenceByAccount, leadCount: contacts.leadCount, followupCount: contacts.followupCount, period };
-  const audioSummary = buildAudioSummary(newAudioRows);
-
-  let report;
-  if (cached) {
-    const delta = await gemini.analyzeDailyChatsDelta(
-      deltaText.text || 'لا توجد رسائل نصية جديدة؛ يوجد تحديث صوتي موضح أدناه.',
-      { ...reportStats, deltaChats: deltaText.stats.chats || newAudioRows.length },
-      reportDate, audioSummary, cached.scores || [], accountId || null, period);
-    if (!delta.success) {
-      const gated = applyEvidenceGate(cached.report, cached.scores, evidenceByAccount);
-      return { ...cached, report: gated.report, scores: gated.scores, date: selectedDate, period, currentStats,
-        leadCount: contacts.leadCount, followupCount: contacts.followupCount,
-        monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-        audioEvidence: buildAudioEvidence(audioRows), cached: true, pendingUpdateError: delta.error };
-    }
-    const deltaAppendix = hasUsefulReportAppendix(delta.appendix)
-      ? `\n\n---\n\n### ملحق تحديث — رسائل جديدة منذ آخر استخراج\n\n${delta.appendix.trim()}`
-      : '';
-    report = { ...cached, success: true, stats: reportStats,
-      report: `${cached.report}${deltaAppendix}`,
-      scores: delta.scores.length ? delta.scores : cached.scores, model: delta.model,
-      incrementalUpdate: true, analyzedNewMessages: newMessages.length, analyzedNewAudio: newAudioRows.length };
-  } else {
-    report = await gemini.analyzeDailyChats(
-      fullText.text || 'لا توجد رسائل نصية في هذه الفترة؛ توجد تسجيلات صوتية موضحة أدناه.',
-      reportStats, reportDate, buildAudioSummary(validAudioRows), accountId || null, period);
-  }
-
-  if (report.success) {
-    report.report = removeDuplicateActivitySection(report.report);
-    const gated = applyEvidenceGate(report.report, report.scores, evidenceByAccount);
-    report.report = gated.report;
-    report.scores = gated.scores;
-    report.period = period;
-    report.date = selectedDate;
-    report.leadCount = contacts.leadCount;
-    report.followupCount = contacts.followupCount;
-    report.currentStats = currentStats;
-    report.processedManifest = manifest;
-    if (!['last48h', 'last7days'].includes(period) && Array.isArray(report.scores) && report.scores.length) {
-      const leadCounts = {}, followupCounts = {};
-      for (const contact of contacts.leads) leadCounts[contact.accountId] = (leadCounts[contact.accountId] || 0) + 1;
-      for (const contact of contacts.followups) followupCounts[contact.accountId] = (followupCounts[contact.accountId] || 0) + 1;
-      const conversationCounts = Object.fromEntries(Object.entries(dateStats.perAccount || {}).map(([id, row]) => [id, row.chats]));
-      const reliableScores = report.scores.filter(score => score.evidenceStatus !== 'insufficient');
-      await db.saveSalesDailyScores(reliableScores, { date: selectedDate, leadCounts, followupCounts, conversationCounts });
-    }
-    report.monthlyScores = await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null);
-    if (['last48h', 'last7days'].includes(period)) {
-      const timestamps = [...messages.map(row => row.timestamp), ...audioRows.map(row => row.timestamp)].map(value => new Date(value).getTime()).filter(Number.isFinite);
-      if (timestamps.length) report.cacheValidUntil = new Date(timestamps.reduce((earliest, value) => Math.min(earliest, value), Infinity) + (period === 'last7days' ? db.LAST7_MS : 48 * 60 * 60 * 1000)).toISOString();
-    }
-    if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
-  }
-  if (report.success) report.audioEvidence = buildAudioEvidence(audioRows);
-  return report;
+  return reportService;
 }
-
 async function generateDailyReport(request = {}) {
-  if (!db) return generateDailyReportInternal(request);
-  const period = ['today', 'yesterday', 'last48h', 'last7days'].includes(request.period) ? request.period : 'today';
-  const today = db.getLocalDateString();
-  const reportDate = period === 'yesterday' ? shiftDateByDays(today, -1) : today;
-  const lockKey = `${request.accountId || '__all__'}::${period}::${reportDate}`;
-  if (reportGenerationLocks.has(lockKey)) return reportGenerationLocks.get(lockKey);
-  const pending = generateDailyReportInternal({ ...request, period });
-  reportGenerationLocks.set(lockKey, pending);
-  try {
-    return await pending;
-  } finally {
-    if (reportGenerationLocks.get(lockKey) === pending) reportGenerationLocks.delete(lockKey);
-  }
+  return getReportService().generateDailyReport(request);
 }
 
-function reportStatsForEmpty(dateStats, contacts) {
-  return { ...dateStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount };
-}
 
 ipcMain.handle('generate-daily-report', (_event, request) => generateDailyReport(request));
 
@@ -1110,16 +847,6 @@ function getExcludedPhonesNormalized() {
   return set;
 }
 
-function getAccountScheduleMap() {
-  const accounts = readConfiguredSalesAccounts();
-  const map = new Map();
-  for (const acc of accounts) {
-    if (acc && acc.id) {
-      map.set(acc.id, acc.schedule || { enabled: true, start: '09:00', end: '18:00', workDays: [0, 1, 2, 3, 4, 6] });
-    }
-  }
-  return map;
-}
 
 async function runAutomaticPreviousDayReports() {
   if (!db || automaticReportsRunning) return;

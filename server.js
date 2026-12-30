@@ -20,10 +20,11 @@ const db = require('./database');
 
 const app = express();
 const PORT = Number(process.env.DASHBOARD_PORT || process.env.PORT || 3050);
-const HOST = process.env.DASHBOARD_HOST || process.env.HOST || '0.0.0.0';
+// الافتراضي: الموقع بيسمع على الجهاز نفسه بس، والدخول من برة عن طريق Nginx بـ HTTPS
+const HOST = process.env.DASHBOARD_HOST || process.env.HOST || '127.0.0.1';
 
-// دعم الـ Reverse Proxy (مثل Nginx عند تشغيل النطاق whatsi.khatwa-study.com)
-app.set('trust proxy', true);
+// دعم الـ Reverse Proxy (Nginx على نفس السيرفر). مش بنثق في X-Forwarded-For من أي حد تاني.
+app.set('trust proxy', 'loopback');
 
 // معالجة JSON والطلبات
 app.use(express.json({ limit: '10mb' }));
@@ -51,8 +52,6 @@ async function authenticateRequest(req, res, next) {
     let token = null;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       token = authHeader.slice(7).trim();
-    } else if (req.query && req.query.token) {
-      token = String(req.query.token).trim();
     }
 
     if (!token) {
@@ -105,13 +104,36 @@ app.get('/api/health', (req, res) => {
 
 // ===== 2. AUTH & USER MANAGEMENT ROUTES =====
 
-// 2.1. تسجيل الدخول
+// 2.1. تسجيل الدخول — بحد للمحاولات: 5 محاولات غلط لنفس الاسم أو 20 من نفس الجهاز في 15 دقيقة
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const loginFailures = new Map();
+function loginBlocked(key, max) {
+  const entry = loginFailures.get(key);
+  if (!entry || Date.now() - entry.first > LOGIN_WINDOW_MS) { loginFailures.delete(key); return 0; }
+  return entry.count >= max ? Math.ceil((entry.first + LOGIN_WINDOW_MS - Date.now()) / 60000) : 0;
+}
+function noteLoginFailure(key) {
+  const entry = loginFailures.get(key);
+  if (!entry || Date.now() - entry.first > LOGIN_WINDOW_MS) loginFailures.set(key, { first: Date.now(), count: 1 });
+  else entry.count++;
+}
+setInterval(() => { for (const [k, v] of loginFailures) if (Date.now() - v.first > LOGIN_WINDOW_MS) loginFailures.delete(k); }, 10 * 60 * 1000).unref();
+
 app.post('/api/auth/login', async (req, res) => {
+  const { username, password } = req.body || {};
+  const ipKey = `ip:${req.ip}`;
+  const userKey = `user:${String(username || '').trim().toLowerCase()}`;
+  const wait = loginBlocked(userKey, 5) || loginBlocked(ipKey, 20);
+  if (wait) {
+    return res.status(429).json({ success: false, error: `محاولات دخول غلط كتير. جرب تاني بعد ${wait} دقيقة.` });
+  }
   try {
-    const { username, password } = req.body;
     const result = await authService.login(username, password);
+    loginFailures.delete(userKey);
     res.json({ success: true, ...result });
   } catch (err) {
+    noteLoginFailure(userKey);
+    noteLoginFailure(ipKey);
     res.status(401).json({ success: false, error: err.message });
   }
 });
@@ -402,7 +424,34 @@ app.get('/api/chat-lookup', authenticateRequest, async (req, res) => {
 app.get('/api/full-chat', authenticateRequest, async (req, res) => {
   try {
     const { chatId, accountId } = req.query;
-    res.json(await reportService.getFullChat({ chatId, accountId, allowedAccountIds: allowedAccountsFor(req) }));
+    const data = await reportService.getFullChat({ chatId, accountId, allowedAccountIds: allowedAccountsFor(req) });
+    // كل ما حد يفتح شات: نطلب من البرنامج يراجعه من واتساب (لو متراجعش آخر 6 ساعات) عشان أي رسالة ناقصة تتسجل
+    if (data.success && data.chat.accountId && req.query.sync !== '0') {
+      const r = await db.requestChatSync({ accountId: data.chat.accountId, chatId, requestedBy: req.user.username, freshMinutes: 360 }).catch(() => null);
+      if (r && (r.created || r.existing)) data.chat.sync = { status: 'pending' };
+    }
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+app.post('/api/chat-sync', authenticateRequest, async (req, res) => {
+  try {
+    const { chatId, accountId } = req.body || {};
+    if (!chatId || !accountId) return res.status(400).json({ success: false, error: 'chatId و accountId مطلوبين' });
+    const allowed = allowedAccountsFor(req);
+    if (Array.isArray(allowed) && !allowed.includes(accountId)) return res.status(403).json({ success: false, error: 'مش مسموح لك على الحساب ده' });
+    res.json({ success: true, ...(await db.requestChatSync({ accountId, chatId, requestedBy: req.user.username })) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+app.get('/api/chat-sync', authenticateRequest, async (req, res) => {
+  try {
+    const { chatId, accountId } = req.query;
+    const allowed = allowedAccountsFor(req);
+    if (Array.isArray(allowed) && !allowed.includes(accountId)) return res.status(403).json({ success: false, error: 'مش مسموح لك على الحساب ده' });
+    res.json({ success: true, sync: await db.getChatSyncStatus({ accountId, chatId }) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -467,6 +516,39 @@ function allowedAccountsFor(req) {
   return req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
 }
 
+app.get('/api/alerts', authenticateRequest, async (req, res) => {
+  try {
+    res.json({ success: true, alerts: await db.getManagerAlerts({ accountIds: allowedAccountsFor(req), limit: req.query.limit }) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// "التقييم ده غلط": يطلع من المتوسط ويتقيّم تاني حالًا بملاحظة المدير
+app.post('/api/qc-dispute', authenticateRequest, async (req, res) => {
+  try {
+    const { chatId, accountId, note = '' } = req.body || {};
+    if (!chatId || !accountId) return res.status(400).json({ success: false, error: 'chatId و accountId مطلوبين' });
+    const allowed = allowedAccountsFor(req);
+    if (Array.isArray(allowed) && !allowed.includes(accountId)) return res.status(403).json({ success: false, error: 'مش مسموح لك على الحساب ده' });
+    const result = await db.disputeChatQc({ chatId, accountId, note, userName: req.user.name || req.user.username || '' });
+    if (!result) return res.status(404).json({ success: false, error: 'الشات ده ملهوش تقييم' });
+    reportService.generateOrUpdateCustomerBrief({ chatId, accountId, force: true })
+      .catch(err => console.warn('[QcDispute] re-evaluation failed:', err.message));
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/qc-feedback', authenticateRequest, requireBoardMember, async (req, res) => {
+  try {
+    res.json({ success: true, ...(await db.getQcFeedbackStats(req.query.days)) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get('/api/qc-chats', authenticateRequest, async (req, res) => {
   try {
     const options = { days: req.query.days, accountId: req.query.accountId || null, allowedAccountIds: allowedAccountsFor(req) };
@@ -521,6 +603,57 @@ app.get('/api/unanswered-questions', authenticateRequest, async (req, res) => {
 });
 
 // 3.15.2. حالة موديلات Gemini (متاح / في فترة راحة) للمراقبة
+// إعادة تفريغ الفويسات اللي فشلت (فويس معين أو كل اللي فشل في آخر 30 يوم)
+app.post('/api/audio/retry', authenticateRequest, async (req, res) => {
+  try {
+    const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+    const ids = Array.isArray(req.body.audioIds) ? req.body.audioIds.filter(id => /^\d+$/.test(String(id))) : null;
+    if (!ids && !req.user.isBoardMember) return res.status(403).json({ success: false, error: 'إعادة كل الفويسات لمجلس الإدارة بس' });
+    const count = await db.retryFailedAudio({ audioIds: ids, accountIds: allowedAccounts });
+    res.json({ success: true, count });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// تشغيل الفويس نفسه من الموقع
+app.get('/api/audio/:id/file', authenticateRequest, async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).end();
+    const row = await db.getAudioFile(req.params.id);
+    const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+    if (!row || (allowedAccounts && !allowedAccounts.includes(row.account_id)) || db.isExcludedChat(row.chat_id, row.customer_phone)) {
+      return res.status(404).json({ success: false, error: 'الفويس مش موجود' });
+    }
+    if (!row.file_path || !fs.existsSync(row.file_path)) return res.status(404).json({ success: false, error: 'ملف الفويس مش محفوظ على السيرفر' });
+    res.setHeader('Content-Type', 'audio/ogg');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    fs.createReadStream(row.file_path).pipe(res);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// حالة اتصال واتساب لكل سيلز (آخر مرة البرنامج كان شغال ومتصل)
+app.get('/api/capture-status', authenticateRequest, async (req, res) => {
+  try {
+    const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
+    const list = (await getCaptureStatus()).filter(a => !allowedAccounts || allowedAccounts.includes(a.accountId));
+    res.json({ success: true, accounts: list });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// تكلفة Gemini (مسجلة لكل طلب) مقسمة حسب نوع الشغل والموديل
+app.get('/api/gemini-cost', authenticateRequest, requireBoardMember, async (req, res) => {
+  try {
+    res.json({ success: true, ...(await db.getGeminiCostSummary(Number(req.query.days) || 30)) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get('/api/model-status', authenticateRequest, requireBoardMember, (req, res) => {
   res.json({ success: true, models: reportService.getModelStatus() });
 });
@@ -528,8 +661,20 @@ app.get('/api/model-status', authenticateRequest, requireBoardMember, (req, res)
 // 3.16. قناة البث اللحظي للرسائل الجديدة عبر Server-Sent Events (SSE)
 const sseClients = new Set();
 
+// تذكرة البث: بتتطلب بالتوكن في الهيدر، وصالحة دقيقة واحدة ولمرة واحدة (بدل التوكن في الرابط)
+const sseTickets = new Map();
+app.post('/api/live-stream/ticket', authenticateRequest, (req, res) => {
+  const ticket = require('crypto').randomBytes(24).toString('hex');
+  sseTickets.set(ticket, { token: req.token, expiresAt: Date.now() + 60000 });
+  for (const [k, v] of sseTickets) if (v.expiresAt < Date.now()) sseTickets.delete(k);
+  res.json({ success: true, ticket });
+});
+
 app.get('/api/live-stream', async (req, res) => {
-  const token = req.query.token || (req.headers.authorization ? req.headers.authorization.slice(7) : null);
+  const entry = req.query.ticket ? sseTickets.get(String(req.query.ticket)) : null;
+  if (entry) sseTickets.delete(String(req.query.ticket));
+  const token = entry && entry.expiresAt >= Date.now() ? entry.token
+    : (req.headers.authorization ? req.headers.authorization.slice(7) : null);
   if (!token) {
     return res.status(401).json({ error: 'Unauthorized SSE connection' });
   }
@@ -618,6 +763,106 @@ async function startRealtimeLiveTracker() {
 
 // تشغيل التحديث التلقائي اليومي لملخصات الطلاب في نهاية كل يوم
 let lastBriefRunDate = '';
+// ─── تنبيه فصل واتساب: لو حساب ملهوش نبضة اتصال من 15 دقيقة جوه مواعيد شغله ─────────
+const CAPTURE_STALE_MIN = 15;
+async function getCaptureStatus() {
+  const accounts = await reportService.loadAccounts().catch(() => []);
+  const rows = await db.getPrisma().$queryRaw`SELECT account_id, MAX(bucket_at) AS last_at FROM account_uptime GROUP BY account_id`.catch(() => []);
+  const lastById = new Map(rows.map(r => [r.account_id, new Date(r.last_at).getTime()]));
+  const schedules = reportService.getAccountScheduleMapSync();
+  const now = Date.now();
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(new Date(now)).map(p => [p.type, p.value]));
+  const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(parts.weekday);
+  const minutes = Number(parts.hour) * 60 + Number(parts.minute);
+  return (accounts || []).filter(a => a && a.id).map(a => {
+    const sc = schedules.get(a.id) || { start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
+    const toMin = v => { const [h, m] = String(v).split(':').map(Number); return (h || 0) * 60 + (m || 0); };
+    const inShift = (sc.workDays || []).includes(weekday) && minutes >= toMin(sc.start) && minutes < toMin(sc.end);
+    // آخر نبضة = بداية خانة الـ 5 دقايق، فبنزود 5 دقايق
+    const lastAt = lastById.get(a.id) || null;
+    const minutesAgo = lastAt ? Math.max(0, Math.round((now - lastAt) / 60000) - 5) : null;
+    const connected = minutesAgo !== null && minutesAgo < CAPTURE_STALE_MIN;
+    return { accountId: a.id, accountName: a.name, connected, inShift, lastAt: lastAt ? new Date(lastAt + 5 * 60000).toISOString() : null, minutesAgo, alert: inShift && !connected };
+  });
+}
+
+let captureAlertState = new Map();
+async function checkCaptureAlerts() {
+  const list = await getCaptureStatus();
+  for (const a of list) {
+    const was = captureAlertState.get(a.accountId) || false;
+    if (a.alert && !was) {
+      console.warn(`[CaptureAlert] ⚠️ واتساب ${a.accountName} مش متصل${a.minutesAgo !== null ? ` من ${a.minutesAgo} دقيقة` : ' (مفيش أي تسجيل اتصال)'}`);
+      await sendAlertWebhook(`⚠️ واتساب ${a.accountName} مش متصل في Whatsi${a.minutesAgo !== null ? ` من ${a.minutesAgo} دقيقة` : ''}. افتح البرنامج على السيرفر وتأكد إن واتساب شغال.`);
+    } else if (!a.alert && was && a.connected) {
+      await sendAlertWebhook(`✅ واتساب ${a.accountName} رجع اتصل في Whatsi.`);
+    }
+    captureAlertState.set(a.accountId, a.alert);
+  }
+}
+// اختياري: ALERT_WEBHOOK_URL (Slack/Discord/Google Chat أو أي webhook بياخد JSON فيه text)
+async function sendAlertWebhook(text) {
+  const url = process.env.ALERT_WEBHOOK_URL;
+  if (!url) return;
+  try {
+    await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, content: text }) });
+  } catch (err) {
+    console.warn('[CaptureAlert] webhook failed:', err.message);
+  }
+}
+function startCaptureAlerts() {
+  setInterval(() => { checkCaptureAlerts().catch(err => console.warn('[CaptureAlert]', err.message)); }, 5 * 60 * 1000).unref();
+  setInterval(() => { runManagerAlerts().catch(err => console.warn('[Alerts]', err.message)); }, 60 * 1000).unref();
+}
+
+// ─── تنبيهات المدير الفورية ──────────────────────────────────────────────────────
+// 1) طالب قال هيدفع وآخر رسالة منه ومحدش رد من DEAL_WAIT_MIN دقيقة (جوه مواعيد السيلز).
+// 2) التنبيهات اللي اتسجلت (سعر غلط، فلوس برة الشركة، السيلز مسح رسالة) بتتبعت على الموقع والـ webhook.
+const DEAL_WAIT_MIN = Number(process.env.DEAL_WAIT_ALERT_MINUTES || 20);
+function cairoNowParts() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(new Date()).map(x => [x.type, x.value]));
+  return { weekday: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday), minutes: Number(p.hour) * 60 + Number(p.minute) };
+}
+function inShiftNow(accountId, schedules) {
+  const sc = schedules.get(accountId) || { start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
+  const toMin = v => { const [h, m] = String(v || '').split(':').map(Number); return (h || 0) * 60 + (m || 0); };
+  const { weekday, minutes } = cairoNowParts();
+  return (sc.workDays || []).includes(weekday) && minutes >= toMin(sc.start) && minutes < toMin(sc.end);
+}
+let alertsRunning = false;
+async function runManagerAlerts() {
+  if (alertsRunning) return;
+  alertsRunning = true;
+  try {
+    const schedules = reportService.getAccountScheduleMapSync();
+    const waiting = await db.getCommittedWaitingChats(DEAL_WAIT_MIN);
+    for (const w of waiting) {
+      if (!inShiftNow(w.account_id, schedules)) continue;
+      const mins = Math.round((Date.now() - new Date(w.last_at).getTime()) / 60000);
+      const student = db.realCustomerName(w.customer_name, w.chat_id) || db.formatPhoneNumber(w.customer_phone) || 'طالب';
+      await db.createManagerAlert({
+        kind: 'deal_waiting', accountId: w.account_id, accountName: w.account_name || '', chatId: w.chat_id,
+        dedupeKey: `deal_waiting:${w.account_id}:${w.chat_id}:${new Date(w.last_at).toISOString()}`,
+        title: `💰 ${student} جاهز يدفع ومستني رد من ${w.account_name || 'السيلز'} من ${mins} دقيقة`,
+        detail: w.evidence ? `الطالب قال: «${String(w.evidence).slice(0, 300)}»` : ''
+      });
+    }
+    const fresh = await db.takeUnsentAlerts();
+    for (const a of fresh) {
+      await sendAlertWebhook(`${a.title}${a.detail ? `\n${a.detail}` : ''}`);
+      for (const client of sseClients) {
+        try {
+          const u = client.user || {};
+          if (!u.isBoardMember && !u.allAccounts && !(u.allowedAccounts || []).includes(a.account_id)) continue;
+          client.write(`data: ${JSON.stringify({ type: 'manager_alert', alert: a })}\n\n`);
+        } catch (_) { sseClients.delete(client); }
+      }
+    }
+  } finally {
+    alertsRunning = false;
+  }
+}
+
 function scheduleDailyBriefsRunner() {
   setInterval(async () => {
     try {
@@ -659,6 +904,7 @@ app.use((req, res) => {
 reportService.initialize().then(() => {
   startRealtimeLiveTracker();
   scheduleDailyBriefsRunner();
+  startCaptureAlerts();
   app.listen(PORT, HOST, () => {
     console.log(`====================================================`);
     console.log(`🚀 [Whatsi Dashboard] Web Server running at:`);

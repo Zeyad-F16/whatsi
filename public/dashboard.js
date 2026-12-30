@@ -299,7 +299,7 @@ window.openAddUserModal = function() {
   document.getElementById('user-edit-name').value = '';
   document.getElementById('user-edit-password').value = '';
   document.getElementById('user-edit-password').required = true;
-  document.getElementById('user-password-hint').textContent = 'كلمة السر مطلوبة لإنشاء الحساب (4 أحرف فأكثر).';
+  document.getElementById('user-password-hint').textContent = 'كلمة السر مطلوبة لإنشاء الحساب (8 حروف على الأقل، فيها حروف وأرقام).';
   document.getElementById('user-edit-role').value = 'SALES_MANAGER_QC';
   document.getElementById('scope-all').checked = true;
   document.getElementById('scope-specific').checked = false;
@@ -423,9 +423,9 @@ window.submitUserEditForm = async function(e) {
   };
 
   if (password) {
-    if (password.length < 4) {
+    if (password.length < 8 || !/[A-Za-z\u0600-\u06FF]/.test(password) || !/\d/.test(password)) {
       if (errorEl) {
-        errorEl.textContent = 'كلمة السر يجب ألا تقل عن 4 أحرف';
+        errorEl.textContent = 'كلمة السر لازم تكون 8 حروف على الأقل وفيها حروف وأرقام';
         errorEl.style.display = 'block';
       }
       return;
@@ -500,6 +500,8 @@ async function init() {
   await loadMonthlyScores();
   connectSSE();
   startPeriodicSync();
+  startCaptureStatus();
+  loadAlerts();
 }
 
 // ===== Accounts Management =====
@@ -779,14 +781,7 @@ function renderChatLookup() {
   const input = box.querySelector('.clk-input');
 
   async function openChat(chatId, accountId) {
-    body.innerHTML = '<p class="qcx-loading">جاري تحميل الشات كله...</p>';
-    try {
-      const data = await lookupJson(`/api/full-chat?chatId=${encodeURIComponent(chatId)}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`);
-      if (!data.success) throw new Error(data.error || 'تعذر تحميل الشات');
-      body.innerHTML = renderFullChat(data.chat, data.messages);
-    } catch (err) {
-      body.innerHTML = `<p class="clk-error">${escapeHtml(err.message)}</p>`;
-    }
+    await loadFullChatInto(body, chatId, accountId);
   }
 
   box.querySelector('.clk-form').addEventListener('submit', async ev => {
@@ -837,7 +832,12 @@ function renderFullChat(chat, messages) {
       </div>
       ${qc.brief || qc.summary ? `<p class="clk-brief">${escapeHtml(qc.brief || qc.summary)}</p>` : ''}
       ${violations.length ? `<div class="clk-viol"><b>الأخطاء:</b>${violations.map(v => { const code = typeof v === 'string' ? v : v.code; return `<div class="clk-viol-item"><span class="clk-tag">${escapeHtml(QC_VIOLATION_TITLES[code] || code)}</span>${v.quote ? ` «${escapeHtml(v.quote)}»` : ''}${v.betterReply ? `<div class="clk-better">✅ الأصح: «${escapeHtml(v.betterReply)}»</div>` : ''}</div>`; }).join('')}</div>` : '<p class="clk-good">مفيش أخطاء في الشات ده ✅</p>'}
-      ${qc.evaluatedAt ? `<small class="clk-note">آخر تقييم: ${escapeHtml(qc.evaluatedAt)}</small>` : ''}
+      <div class="clk-qc-foot">
+        ${qc.evaluatedAt ? `<small class="clk-note">آخر تقييم: ${escapeHtml(qc.evaluatedAt)}</small>` : ''}
+        ${qc.disputed
+          ? `<span class="clk-disputed">⏳ اتعلم عليه إنه غلط${qc.disputedBy ? ` (${escapeHtml(qc.disputedBy)})` : ''} وبيتقيّم تاني دلوقتي، ومش داخل في المتوسط لحد ما يخلص.</span>`
+          : (qc.accountId ? `<button type="button" class="audio-btn" data-chat="${escapeHtml(chat.chatId)}" data-acc="${escapeHtml(qc.accountId)}" onclick="disputeQc(this)">⚠️ التقييم ده غلط</button>` : '')}
+      </div>
     </div>`;
   }
   let lastDate = '';
@@ -848,12 +848,15 @@ function renderFullChat(chat, messages) {
     const content = m.type === 'audio'
       ? `<div class="clk-voice">🎤 فويس${m.durationSec ? ` · ${m.durationSec} ث` : ''}</div>${m.transcript ? `<div class="clk-text">${escapeHtml(m.transcript)}</div>` : '<div class="clk-text clk-muted">لسه متفرغش</div>'}`
       : `<div class="clk-text">${escapeHtml(m.text || '')}</div>`;
-    return `${sep}<div class="clk-msg ${mine ? 'clk-sales' : 'clk-cust'}"><div class="clk-bubble">${content}<small>${mine ? '👔 ' + escapeHtml(m.accountName || 'السيلز') : '👤 الطالب'} · ${escapeHtml(m.displayTime || '')}</small></div></div>`;
+    const changeHtml = (m.changes || []).map(ch => ch.kind === 'deleted'
+      ? `<div class="clk-change clk-deleted">🗑️ ${mine ? 'السيلز' : 'الطالب'} مسح الرسالة دي (${escapeHtml(ch.at)}) — ده النص اللي كان مكتوب</div>`
+      : `<div class="clk-change clk-edited">✏️ اتعدلت (${escapeHtml(ch.at)}) لـ: «${escapeHtml(ch.newText)}»</div>`).join('');
+    return `${sep}<div class="clk-msg ${mine ? 'clk-sales' : 'clk-cust'}"><div class="clk-bubble${(m.changes || []).some(ch => ch.kind === 'deleted') ? ' clk-was-deleted' : ''}">${content}${changeHtml}<small>${mine ? '👔 ' + escapeHtml(m.accountName || 'السيلز') : '👤 الطالب'} · ${escapeHtml(m.displayTime || '')}</small></div></div>`;
   }).join('');
   return `<div class="clk-chat">
     <div class="clk-info">
       <div>${studentLabel(chat)} <small class="clk-id" dir="ltr">${escapeHtml(chat.chatId)}</small><br><small>مع السيلز <b>${escapeHtml(chat.accountName)}</b> · من ${escapeHtml(chat.firstAt)} لحد ${escapeHtml(chat.lastAt)}</small></div>
-      <div class="clk-counts"><span>${c.total} رسالة</span><span>👔 ${c.sales}</span><span>👤 ${c.customer}</span><span>🎤 ${c.voices} فويس${c.untranscribed ? ` (${c.untranscribed} لسه متفرغوش)` : ''}</span></div>
+      <div class="clk-counts">${chat.changes && chat.changes.deleted ? `<span class="clk-bad">🗑️ ${chat.changes.deleted} اتمسحت</span>` : ''}${chat.changes && chat.changes.edited ? `<span>✏️ ${chat.changes.edited} اتعدلت</span>` : ''}<span>${c.total} رسالة</span><span>👔 ${c.sales}</span><span>👤 ${c.customer}</span><span>🎤 ${c.voices} فويس${c.untranscribed ? ` (${c.untranscribed} لسه متفرغوش)` : ''}</span></div>
     </div>
     ${qcHtml}
     <div class="clk-thread">${bubbles}</div>
@@ -1473,6 +1476,10 @@ function renderAudioEvidence(items) {
         <p class="audio-evidence-classification${item.abusive ? ' audio-evidence-classification--abusive' : ''}">تصنيف المحتوى: ${escapeHtml(item.abuseLabel || 'غير مصنّف')}</p>
         ${item.abuseReason ? `<p class="audio-evidence-reason">${escapeHtml(item.abuseReason)}</p>` : ''}
         <p class="audio-evidence-meta">${item.customerPhone ? `واتساب: ${escapeHtml(item.customerPhone)}` : ''} ${item.durationSec ? `· المدة: ${item.durationSec} ثانية` : ''}</p>
+        <div class="audio-actions" data-audio-id="${escapeHtml(item.id || '')}">
+          <button type="button" class="audio-btn" onclick="playAudio(this)">▶️ اسمع الفويس</button>
+          ${/^تعذر التفريغ/.test(item.tone || '') && !item.transcript ? '<button type="button" class="audio-btn" onclick="retryAudio(this)">🔁 إعادة التفريغ</button>' : ''}
+        </div>
         <strong>التفريغ الصوتي:</strong>
         <pre class="audio-transcript-raw${item.abusive ? ' audio-transcript-raw--abusive' : ''}" dir="auto">${escapeHtml(item.transcript || 'لا يوجد تفريغ متاح.')}</pre>
         ${item.tone ? `<p class="audio-evidence-tone">نبرة الصوت: ${escapeHtml(item.tone)}</p>` : ''}
@@ -1686,7 +1693,7 @@ window.openWorkSchedulesModal = function() {
     container.innerHTML = '<p style="text-align:center; padding: 20px;">لا توجد حسابات مبيعات مسجلة حالياً.</p>';
   } else {
     for (const acc of accounts) {
-      const schedule = acc.schedule || { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
+      const schedule = acc.schedule || { enabled: true, start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
       const card = document.createElement('div');
       card.className = 'schedule-account-card';
       const initial = (acc.name || '').charAt(0).toUpperCase() || 'ح';
@@ -1696,7 +1703,7 @@ window.openWorkSchedulesModal = function() {
         : 'طوال الأسبوع';
 
       const hoursText = schedule.enabled !== false
-        ? `من ${schedule.start || '10:00'} إلى ${schedule.end || '19:00'}`
+        ? `من ${schedule.start || '10:00'} إلى ${schedule.end || '18:00'}`
         : 'غير محدد (متاح دائماً)';
 
       card.innerHTML = `
@@ -1752,10 +1759,10 @@ window.toggleScheduleInputs = function() {
 };
 
 function setScheduleToModal(schedule = null) {
-  const s = schedule || { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
+  const s = schedule || { enabled: true, start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
   document.getElementById('account-schedule-enabled').checked = s.enabled !== false;
   document.getElementById('account-work-start').value = s.start || '10:00';
-  document.getElementById('account-work-end').value = s.end || '19:00';
+  document.getElementById('account-work-end').value = s.end || '18:00';
   const workDays = Array.isArray(s.workDays) ? s.workDays.map(Number) : [6, 0, 1, 2, 3, 4];
   document.querySelectorAll('input[name="work-day-check"]').forEach(cb => {
     cb.checked = workDays.includes(Number(cb.value));
@@ -1766,7 +1773,7 @@ function setScheduleToModal(schedule = null) {
 function getScheduleFromModal() {
   const enabled = document.getElementById('account-schedule-enabled').checked;
   const start = document.getElementById('account-work-start').value || '10:00';
-  const end = document.getElementById('account-work-end').value || '19:00';
+  const end = document.getElementById('account-work-end').value || '18:00';
   const checks = document.querySelectorAll('input[name="work-day-check"]:checked');
   const workDays = Array.from(checks).map(cb => Number(cb.value));
   return { enabled, start, end, workDays };
@@ -1890,7 +1897,7 @@ function showToast(message, type = 'info') {
 // ===== Server-Sent Events (SSE) Realtime Stream =====
 let sseWasConnected = false;
 
-function connectSSE() {
+async function connectSSE() {
   const statusLabel = document.getElementById('sse-status-label');
 
   if (sseConnection) {
@@ -1900,7 +1907,16 @@ function connectSSE() {
   const token = localStorage.getItem('whatsi_auth_token') || '';
   if (!token) return;
 
-  sseConnection = new EventSource(`/api/live-stream?token=${encodeURIComponent(token)}`);
+  // تذكرة قصيرة لمرة واحدة بدل التوكن نفسه في الرابط (عشان التوكن ميتسجلش في logs السيرفر)
+  let ticket = '';
+  try {
+    const res = await fetch('/api/live-stream/ticket', { method: 'POST' });
+    const data = await res.json();
+    ticket = data.ticket || '';
+  } catch (_) {}
+  if (!ticket) { setTimeout(connectSSE, 30000); return; }
+
+  sseConnection = new EventSource(`/api/live-stream?ticket=${encodeURIComponent(ticket)}`);
 
   sseConnection.onopen = () => {
     if (statusLabel) statusLabel.textContent = 'مزامنة لحظية متصلة (Live Sync)';
@@ -1917,6 +1933,8 @@ function connectSSE() {
       const data = JSON.parse(event.data);
       if (data.type === 'new_events') {
         refreshLiveData();
+      } else if (data.type === 'manager_alert' && data.alert) {
+        onManagerAlert(data.alert);
       }
     } catch (e) {
       console.error('SSE JSON error:', e);
@@ -1925,6 +1943,10 @@ function connectSSE() {
 
   sseConnection.onerror = () => {
     if (statusLabel) statusLabel.textContent = 'إعادة الاتصال بالبث...';
+    // التذكرة بتتستخدم مرة واحدة، فلازم نطلب واحدة جديدة بدل إعادة الاتصال التلقائية
+    const current = sseConnection;
+    current.close();
+    setTimeout(() => { if (sseConnection === current) connectSSE(); }, 5000);
   };
 }
 
@@ -1963,7 +1985,7 @@ const EXTRA_TAG_KINDS = new Set(['bonus', 'overtime', 'outside']);
 function shiftTags(d) {
   const list = (d.tags || []).filter(x => !EXTRA_TAG_KINDS.has(x.kind));
   if (list.length) return list;
-  return [{ cls: 'dim', text: d.isWorkDay ? '—' : 'إجازة (الجمعة)' }];
+  return [{ cls: 'dim', text: d.isWorkDay ? '—' : `إجازة (${d.weekday})` }];
 }
 function renderAttendance(data) {
   const reps = (data.reps || []).filter(r => r.totals.salesMsgs || r.totals.customerMsgs);
@@ -1971,10 +1993,11 @@ function renderAttendance(data) {
   const dur = m => !m ? '—' : m < 60 ? `${m} د` : `${Math.floor(m / 60)} س${m % 60 ? ` ${m % 60} د` : ''}`;
   const daysAr = n => n === 1 ? 'يوم واحد' : n === 2 ? 'يومين' : n <= 10 ? `${n} أيام` : `${n} يوم`;
   const policy = data.policy || { start: '10:00 ص', end: '6:00 م', offDay: 'الجمعة', graceMin: 15, idleGapMin: 30 };
-  return `<p class="att-note">الشيفت من ${escapeHtml(policy.start)} لـ ${escapeHtml(policy.end)} و${escapeHtml(policy.offDay)} إجازة، بتوقيت القاهرة (اليوم بيبدأ 12 ص).
-    <b class="att-c-bonus">بونص</b> = وقت الشغل الفعلي قبل 10 · <b class="att-c-ot">أوفر تايم</b> = وقت الشغل الفعلي بعد 6 أو بالليل أو يوم الجمعة (الرسايل اللي بينها أقل من 15 د تتحسب شغل متصل) ·
+  return `<p class="att-note">مواعيد كل سيلز زي ما اتحددت في "مواعيد وساعات العمل"، ولو مش متحددة: من ${escapeHtml(policy.start)} لـ ${escapeHtml(policy.end)} و${escapeHtml(policy.offDay)} إجازة. كله بتوقيت القاهرة (اليوم بيبدأ 12 ص).
+    <b class="att-c-bonus">بونص</b> = وقت الشغل الفعلي قبل بداية الشيفت · <b class="att-c-ot">أوفر تايم</b> = وقت الشغل الفعلي بعد نهاية الشيفت أو بالليل أو يوم الإجازة (الرسايل اللي بينها أقل من 15 د تتحسب شغل متصل) ·
     <b class="att-c-bad">خصم</b> = تأخير أكتر من ${policy.graceMin} د، أو تكاسل (${policy.idleGapMin} د أو أكتر جوه الشيفت مبعتش فيها ولا رسالة وفي طالب مستني رد)، أو غياب.</p>` + reps.map(rep => {
     const t = rep.totals;
+    const sc = rep.schedule || { startLabel: policy.start, endLabel: policy.end, startShort: '10', endShort: '6', offDays: [policy.offDay] };
     const rows = rep.days.map(d => `<tr class="${!d.isWorkDay && !d.salesMsgs ? 'att-dim' : ''}">
         <td><b>${escapeHtml(d.weekday)}</b><br><small>${escapeHtml(d.date.split('-').reverse().join('/'))}</small></td>
         <td>${d.shiftFirstLabel ?? d.firstLabel}</td><td>${d.shiftLastLabel ?? d.lastLabel}</td>
@@ -1987,7 +2010,7 @@ function renderAttendance(data) {
       <div class="att-head">
         <div><h4>${escapeHtml(rep.accountName)}</h4><small>${rep.trackedFrom && data.days && rep.trackedFrom > data.days[0] ? `المراقبة بدأت ${escapeHtml(rep.trackedFrom.split('-').reverse().join('/'))} · ` : ''}اشتغل ${t.daysWorked} من ${t.workDays} يوم عمل</small></div>
       </div>
-      <h5 class="att-section">🏢 الشغل جوه الشيفت (من ${escapeHtml(policy.start)} لـ ${escapeHtml(policy.end)})</h5>
+      <h5 class="att-section">🏢 الشغل جوه الشيفت (من ${escapeHtml(sc.startLabel)} لـ ${escapeHtml(sc.endLabel)} · ${escapeHtml((sc.offDays || []).join('، ') || 'مفيش')} إجازة)</h5>
       <div class="att-kpis att-kpis-row">
           <span>متوسط أول رسالة في الشيفت <b>${t.avgShiftFirst || '—'}</b></span>
           <span>متوسط آخر رسالة في الشيفت <b>${t.avgShiftLast || '—'}</b></span>
@@ -1995,15 +2018,16 @@ function renderAttendance(data) {
           <span class="${t.lateDays ? 'bad' : ''}">تأخير <b>${t.lateDays ? `${dur(t.lateMin)}</b> <small>في ${daysAr(t.lateDays)}</small>` : '—</b>'}</span>
           <span class="${t.slackDays ? 'bad' : ''}">تكاسل <b>${t.slackDays ? `${dur(t.slackMin)}</b> <small>في ${daysAr(t.slackDays)}</small>` : '—</b>'}</span>
           <span class="${t.absentDays ? 'bad' : ''}">غياب <b>${t.absentDays || '—'}</b></span>
+          ${t.offlineDays ? `<span class="warn">البرنامج كان مقفول <b>${daysAr(t.offlineDays)}</b> <small>مش محسوب غياب</small></span>` : ''}
           <span>ساكت من غير تكاسل <b>${dur((t.shiftSplit || {}).quietMin)}</b></span>
       </div>
-      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة في الشيفت</th><th>آخر رسالة في الشيفت</th><th>الحالة</th><th>ساعات العمل (من 10 ص لـ 6 م)</th><th>شاتات في الشيفت</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
+      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة في الشيفت</th><th>آخر رسالة في الشيفت</th><th>الحالة</th><th>ساعات العمل (من ${escapeHtml(sc.startLabel)} لـ ${escapeHtml(sc.endLabel)})</th><th>شاتات في الشيفت</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
       <small class="att-note">المربعات بتتلون أخضر لو الساعة فيها ولو رسالة واحدة، فالساعة ممكن تكون خضرا وفيها تكاسل. الوقت الحقيقي بالدقايق في الجدول اللي تحت.</small>
       ${shiftTimelineHtml(rep, dur, escapeHtml)}
       <h5 class="att-section att-section-ot">⏰ البونص والأوفر تايم (الشغل برة مواعيد العمل)</h5>
       <div class="att-kpis att-kpis-row">
-          <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل 10 <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
-          <span class="${t.overtimeDays ? 'ot' : ''}">أوفر تايم: اشتغل بعد 6 أو بالليل أو الجمعة <b>${t.overtimeDays ? `${dur(t.overtimeMin)}</b> <small>في ${daysAr(t.overtimeDays)}</small>` : '—</b>'}</span>
+          <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل ${escapeHtml(sc.startShort)} <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
+          <span class="${t.overtimeDays ? 'ot' : ''}">أوفر تايم: اشتغل بعد ${escapeHtml(sc.endShort)} أو بالليل أو يوم الإجازة <b>${t.overtimeDays ? `${dur(t.overtimeMin)}</b> <small>في ${daysAr(t.overtimeDays)}</small>` : '—</b>'}</span>
           <span>إجمالي الشغل الفعلي برة المواعيد <b>${dur(t.outsideWorkMin)}</b> <small>${t.outsideMsgs || 0} رسالة</small></span>
           <span class="${t.outsideChats ? 'ot' : ''}">شاتات برة المواعيد <b>${t.outsideChats || '—'}</b></span>
       </div>
@@ -2097,4 +2121,246 @@ function shiftTimelineHtml(rep, dur, esc) {
     <tbody>${rows.join('')}</tbody></table>
     <small>شغال = رسايل ورا بعض بينها 15 دقيقة أو أقل (المدة من أول رسالة لآخر رسالة + دقيقة). تكاسل = 30 دقيقة أو أكتر من غير ولا رسالة وفي طالب مستني رد. ساكت = مفيش رسايل بس مفيش طالب مستني نص ساعة. مجموع الفترات = مدة الشيفت.</small>
   </details>`;
+}
+
+
+// ─── تشغيل الفويس وإعادة تفريغه ───────────────────────────────────────────────
+window.playAudio = async function playAudio(btn) {
+  const box = btn.closest('.audio-actions');
+  const id = box && box.dataset.audioId;
+  if (!id) return;
+  btn.disabled = true;
+  btn.textContent = '⏳ بيحمل...';
+  try {
+    const res = await fetch(`/api/audio/${encodeURIComponent(id)}/file`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'الفويس مش متاح');
+    const url = URL.createObjectURL(await res.blob());
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.src = url;
+    audio.className = 'audio-player';
+    btn.replaceWith(audio);
+    audio.play().catch(() => {});
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = '▶️ اسمع الفويس';
+    showToast(err.message, 'error');
+  }
+};
+window.retryAudio = async function retryAudio(btn) {
+  const id = btn.closest('.audio-actions')?.dataset.audioId;
+  if (!id) return;
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/audio/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ audioIds: [id] }) });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'تعذر');
+    btn.textContent = data.count ? '✅ اتحط في الطابور، هيتفرغ في خلال دقايق' : 'الفويس ده مش محتاج إعادة';
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message, 'error');
+  }
+};
+
+// ─── تنبيه لو واتساب سيلز فصل أو البرنامج وقع ─────────────────────────────────
+async function refreshCaptureStatus() {
+  const box = document.getElementById('capture-alert');
+  if (!box) return;
+  try {
+    const res = await fetch('/api/capture-status');
+    const data = await res.json();
+    const down = (data.accounts || []).filter(a => a.alert);
+    if (!down.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+    box.innerHTML = `⚠️ ${down.map(a => `واتساب <b>${escapeHtml(a.accountName)}</b> مش متصل${a.minutesAgo !== null ? ` من ${a.minutesAgo} دقيقة` : ' (مفيش تسجيل اتصال لسه)'}`).join(' · ')}. الرسايل مش بتتلقط دلوقتي؛ افتح البرنامج على السيرفر وتأكد إن واتساب شغال. اللي فات هيتسحب لوحده لما يرجع.`;
+    box.classList.remove('hidden');
+  } catch (_) {}
+}
+function startCaptureStatus() {
+  refreshCaptureStatus();
+  setInterval(refreshCaptureStatus, 120000);
+}
+
+// ─── شاشة التكلفة ─────────────────────────────────────────────────────────────
+const COST_TYPE_LABELS = { chat_qc: 'تقييم الشاتات', audio_transcription: 'تفريغ الفويسات', daily_report: 'التقرير اليومي القديم (اتلغى)', connection_test: 'فحص الاتصال' };
+window.openCostSettings = async function openCostSettings() {
+  const modal = document.getElementById('cost-modal');
+  const body = document.getElementById('cost-modal-body');
+  modal.classList.remove('hidden');
+  body.textContent = 'جاري التحميل...';
+  try {
+    const res = await fetch('/api/gemini-cost?days=30');
+    const d = await res.json();
+    if (!d.success) throw new Error(d.error || 'تعذر التحميل');
+    const usd = v => `$${(Number(v) || 0).toFixed(2)}`;
+    body.innerHTML = `
+      <p class="modal-intro">الإجمالي: <b>${usd(d.totalCost)}</b> في ${d.totalCalls} طلب. الأسعار تقديرية من عدد التوكنز.</p>
+      <table class="att-table"><thead><tr><th>نوع الشغل</th><th>طلبات</th><th>فشل</th><th>التكلفة</th></tr></thead><tbody>
+        ${d.byType.map(r => `<tr><td>${escapeHtml(COST_TYPE_LABELS[r.call_type] || r.call_type)}</td><td>${r.calls}</td><td>${r.failed || '—'}</td><td><b>${usd(r.cost)}</b></td></tr>`).join('')}
+      </tbody></table>
+      <div id="qc-feedback-box"><p class="clk-note">بيحمّل دقة التقييم...</p></div>
+      <h4>كل يوم</h4>
+      <table class="att-table"><thead><tr><th>اليوم</th><th>طلبات</th><th>التكلفة</th></tr></thead><tbody>
+        ${d.byDay.map(r => `<tr><td>${escapeHtml(r.day.split('-').reverse().join('/'))}</td><td>${r.calls}</td><td>${usd(r.cost)}</td></tr>`).join('')}
+      </tbody></table>
+      <h4>حسب الموديل</h4>
+      <table class="att-table"><thead><tr><th>الموديل</th><th>طلبات</th><th>التكلفة</th></tr></thead><tbody>
+        ${d.byModel.map(r => `<tr><td dir="ltr">${escapeHtml(r.model)}</td><td>${r.calls}</td><td>${usd(r.cost)}</td></tr>`).join('')}
+      </tbody></table>`;
+    loadQcFeedback();
+  } catch (err) {
+    body.textContent = err.message;
+  }
+};
+
+
+// ─── "التقييم ده غلط" ───────────────────────────────────────────────────────────
+window.disputeQc = async function disputeQc(btn) {
+  const note = window.prompt('إيه اللي غلط في التقييم ده؟ (مثلًا: السيلز رد على السؤال في فويس، أو السعر اللي قاله صح)\nالملاحظة دي هتتبعت مع إعادة التقييم.', '');
+  if (note === null) return;
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/qc-dispute', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatId: btn.dataset.chat, accountId: btn.dataset.acc, note }) });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'تعذر');
+    btn.outerHTML = '<span class="clk-disputed">⏳ اتسجل. الشات بيتقيّم تاني دلوقتي بملاحظتك، ومش داخل في المتوسط لحد ما يخلص (دقيقة تقريبًا).</span>';
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message, 'error');
+  }
+};
+
+async function loadQcFeedback() {
+  const box = document.getElementById('qc-feedback-box');
+  if (!box) return;
+  try {
+    const res = await fetch('/api/qc-feedback?days=30');
+    const d = await res.json();
+    if (!d.success) throw new Error(d.error || '');
+    const pct = d.evaluated ? (Math.floor(((d.evaluated - d.disputed) / d.evaluated) * 1000) / 10).toLocaleString('ar-EG') : null;
+    box.innerHTML = `<h4>دقة التقييم</h4>
+      <p class="modal-intro">${d.disputed ? `المديرين علّموا على <b>${d.disputed}</b> تقييم إنه غلط من ${d.evaluated} شات اتقيّم${pct !== null ? ` (يعني ${pct}% محدش اعترض عليهم)` : ''}${d.avg_change !== null && d.avg_change !== undefined ? ` · الدرجة اتغيرت في المتوسط ${d.avg_change} درجة بعد إعادة التقييم` : ''}${d.pending ? ` · ${d.pending} لسه بيتقيّموا` : ''}.` : `محدش علّم على أي تقييم إنه غلط من ${d.evaluated} شات اتقيّم.`}</p>
+      ${d.recent && d.recent.length ? `<table class="att-table"><thead><tr><th>السيلز</th><th>مين اعترض</th><th>الملاحظة</th><th>الدرجة قبل ← بعد</th></tr></thead><tbody>
+        ${d.recent.map(r => `<tr><td>${escapeHtml(r.account_name || r.account_id)}</td><td>${escapeHtml(r.user_name || '')}</td><td>${escapeHtml(r.note || '—')}</td><td>${r.old_score ?? '—'} ← ${r.resolved_at ? (r.new_score ?? '—') : '⏳'}</td></tr>`).join('')}
+      </tbody></table>` : ''}`;
+  } catch (_) {
+    box.innerHTML = '';
+  }
+}
+
+// ─── تنبيهات المدير الفورية ─────────────────────────────────────────────────────
+let managerAlerts = [];
+const ALERT_SEEN_KEY = 'whatsi_alerts_seen_id';
+function alertTime(ts) {
+  try { return new Intl.DateTimeFormat('ar-EG', { timeZone: 'Africa/Cairo', day: 'numeric', month: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(ts)); } catch { return ''; }
+}
+function updateAlertsBadge() {
+  const badge = document.getElementById('alerts-badge');
+  if (!badge) return;
+  const seen = Number(localStorage.getItem(ALERT_SEEN_KEY) || 0);
+  const unseen = managerAlerts.filter(a => Number(a.id) > seen).length;
+  badge.textContent = unseen > 99 ? '99+' : String(unseen);
+  badge.classList.toggle('hidden', unseen === 0);
+}
+function renderAlertsPanel() {
+  const panel = document.getElementById('alerts-panel');
+  if (!panel) return;
+  if (!managerAlerts.length) { panel.innerHTML = '<p class="alerts-empty">مفيش تنبيهات لسه. هيظهر هنا: طالب جاهز يدفع ومستني رد، سعر غلط، فلوس برة الشركة، أو سيلز مسح رسالة.</p>'; return; }
+  const seen = Number(localStorage.getItem(ALERT_SEEN_KEY) || 0);
+  panel.innerHTML = managerAlerts.map(a => `<button type="button" class="alert-item ${Number(a.id) > seen ? 'unseen' : ''}" data-chat="${escapeHtml(a.chat_id || '')}" data-acc="${escapeHtml(a.account_id || '')}">
+      <b>${escapeHtml(a.title)}</b>${a.detail ? `<span>${escapeHtml(a.detail)}</span>` : ''}<small>${escapeHtml(alertTime(a.created_at))}${a.chat_id ? ' · اضغط لعرض الشات' : ''}</small>
+    </button>`).join('');
+  panel.querySelectorAll('.alert-item').forEach(el => el.addEventListener('click', () => { if (el.dataset.chat) openChatModal(el.dataset.chat, el.dataset.acc); }));
+}
+async function loadAlerts() {
+  try {
+    const res = await fetch('/api/alerts?limit=50');
+    const data = await res.json();
+    if (!data.success) return;
+    managerAlerts = data.alerts || [];
+    updateAlertsBadge();
+    renderAlertsPanel();
+  } catch (_) {}
+}
+window.toggleAlertsPanel = function toggleAlertsPanel() {
+  const panel = document.getElementById('alerts-panel');
+  if (!panel) return;
+  const opening = panel.classList.contains('hidden');
+  panel.classList.toggle('hidden');
+  if (opening) {
+    renderAlertsPanel();
+    if (managerAlerts[0]) localStorage.setItem(ALERT_SEEN_KEY, String(Math.max(...managerAlerts.map(a => Number(a.id) || 0))));
+    updateAlertsBadge();
+  }
+};
+document.addEventListener('click', ev => {
+  const wrap = ev.target.closest && ev.target.closest('.alerts-wrap');
+  if (!wrap) document.getElementById('alerts-panel')?.classList.add('hidden');
+});
+function onManagerAlert(alert) {
+  if (managerAlerts.some(a => a.id === alert.id)) return;
+  managerAlerts.unshift(alert);
+  managerAlerts = managerAlerts.slice(0, 100);
+  updateAlertsBadge();
+  if (!document.getElementById('alerts-panel')?.classList.contains('hidden')) renderAlertsPanel();
+  showToast(alert.title, 'error');
+}
+async function openChatModal(chatId, accountId) {
+  const modal = document.getElementById('chat-modal');
+  const body = document.getElementById('chat-modal-body');
+  document.getElementById('alerts-panel')?.classList.add('hidden');
+  modal.classList.remove('hidden');
+  await loadFullChatInto(body, chatId, accountId);
+}
+
+// ─── تحميل الشات كامل + مراجعته من واتساب ───────────────────────────────────────
+// أول ما الشات يتفتح، البرنامج بيسحبه من واتساب من أوله؛ لما يخلص الشات بيتحدث لوحده بأي رسالة كانت ناقصة.
+async function loadFullChatInto(body, chatId, accountId, { quiet = false } = {}) {
+  if (!quiet) body.innerHTML = '<p class="qcx-loading">جاري تحميل الشات كله...</p>';
+  const token = String(Date.now() + Math.random());
+  body.dataset.chatLoad = token;
+  try {
+    const data = await lookupJson(`/api/full-chat?chatId=${encodeURIComponent(chatId)}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}${quiet ? '&sync=0' : ''}`);
+    if (!data.success) throw new Error(data.error || 'تعذر تحميل الشات');
+    if (body.dataset.chatLoad !== token) return;
+    const before = quiet ? Number(body.dataset.chatCount || 0) : 0;
+    body.innerHTML = syncBarHtml(data.chat, quiet ? data.messages.length - before : null) + renderFullChat(data.chat, data.messages);
+    body.dataset.chatCount = String(data.messages.length);
+    body.querySelector('.clk-sync-btn')?.addEventListener('click', async ev => {
+      ev.target.disabled = true;
+      await fetch('/api/chat-sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatId, accountId: data.chat.accountId }) });
+      body.querySelector('.clk-sync').innerHTML = '⏳ بيسحب الشات كامل من واتساب دلوقتي...';
+      watchChatSync(body, chatId, data.chat.accountId, token);
+    });
+    if (data.chat.sync && (data.chat.sync.status === 'pending' || data.chat.sync.status === 'running')) watchChatSync(body, chatId, data.chat.accountId, token);
+  } catch (err) {
+    if (!quiet) body.innerHTML = `<p class="clk-error">${escapeHtml(err.message)}</p>`;
+  }
+}
+function syncBarHtml(chat, added) {
+  const s = chat.sync;
+  const merged = chat.relatedChatIds && chat.relatedChatIds.length ? ` · اتجمع معاه ${chat.relatedChatIds.length} شات تاني لنفس الطالب` : '';
+  let text;
+  if (!s) text = 'الشات ده لسه متراجعش من واتساب.';
+  else if (s.status === 'pending' || s.status === 'running') text = '⏳ بيسحب الشات كامل من واتساب دلوقتي، والشات هيتحدث لوحده لما يخلص...';
+  else if (s.status === 'error') text = `⚠️ تعذر سحب الشات من واتساب: ${escapeHtml((s.result && s.result.error) || '')}`;
+  else {
+    const r = s.result || {};
+    text = `✅ اتراجع من واتساب ${escapeHtml(s.doneAt)}: ${r.complete ? 'الشات كامل من أول رسالة' : 'واتساب مرجعش رسايل أقدم من كده (ممكن الموبايل يكون مش متصل أو الرسايل القديمة اتمسحت منه)'}${added > 0 ? ` · اتضاف ${added} رسالة كانت ناقصة` : added === 0 ? ' · مكانش فيه رسايل ناقصة' : ''}`;
+  }
+  return `<div class="clk-sync">${text}${merged} <button type="button" class="audio-btn clk-sync-btn">🔄 اسحبه تاني من واتساب</button></div>`;
+}
+function watchChatSync(body, chatId, accountId, token) {
+  let tries = 0;
+  const tick = async () => {
+    if (body.dataset.chatLoad !== token || !body.isConnected || ++tries > 150) return;
+    try {
+      const res = await fetch(`/api/chat-sync?chatId=${encodeURIComponent(chatId)}&accountId=${encodeURIComponent(accountId)}`);
+      const d = await res.json();
+      if (d.success && d.sync && (d.sync.status === 'done' || d.sync.status === 'error')) {
+        return loadFullChatInto(body, chatId, accountId, { quiet: true });
+      }
+    } catch (_) {}
+    setTimeout(tick, 4000);
+  };
+  setTimeout(tick, 4000);
 }
