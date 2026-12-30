@@ -43,6 +43,14 @@ if (!fs.existsSync(publicDir)) {
 }
 app.use(express.static(publicDir));
 
+// الواجهة الجديدة (web/) بعد npm run build:web، شغالة جنب القديمة لحد ما تتنقل كل الشاشات.
+const webDist = path.join(__dirname, 'web', 'dist');
+app.use('/v2', express.static(webDist));
+app.use('/v2', (req, res, next) => {
+  if (req.method !== 'GET' || !fs.existsSync(path.join(webDist, 'index.html'))) return next();
+  res.sendFile(path.join(webDist, 'index.html'));
+});
+
 // ===== AUTHENTICATION MIDDLEWARES =====
 
 async function authenticateRequest(req, res, next) {
@@ -90,6 +98,13 @@ function requireBoardMember(req, res, next) {
   }
   next();
 }
+
+// لو اسم سيلز اتغير، بيظهر بالاسم الجديد في كل الشاشات حتى على الشاتات القديمة.
+app.use('/api', (req, res, next) => {
+  const send = res.json.bind(res);
+  res.json = body => send(reportService.withCurrentNames(body));
+  next();
+});
 
 // ===== API ROUTES =====
 
@@ -169,7 +184,7 @@ app.put('/api/users/:id', authenticateRequest, requireBoardMember, async (req, r
       role,
       allAccounts,
       allowedAccounts
-    });
+    }, req.user.id);
     res.json({ success: true, user });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -229,6 +244,19 @@ app.post('/api/accounts', authenticateRequest, requireBoardMember, async (req, r
   }
 });
 
+// إضافة سيلز أو تعديل واحد لوحده (الواجهة الجديدة)
+const saveOneAccount = async (req, res) => {
+  try {
+    const { name, schedule } = req.body || {};
+    res.json({ success: true, account: await reportService.saveAccount({ id: req.params.id || null, name, schedule }) });
+  } catch (err) {
+    if (!err.badInput) console.error('[Accounts] save failed:', err.message);
+    res.status(err.badInput ? 400 : 500).json({ success: false, error: err.message });
+  }
+};
+app.post('/api/accounts/add', authenticateRequest, requireBoardMember, saveOneAccount);
+app.put('/api/accounts/:id', authenticateRequest, requireBoardMember, saveOneAccount);
+
 // 3.3. جلب الإعدادات (الأرقام المستبعدة - مجلس الإدارة فقط)
 app.get('/api/settings', authenticateRequest, requireBoardMember, (req, res) => {
   try {
@@ -242,8 +270,11 @@ app.get('/api/settings', authenticateRequest, requireBoardMember, (req, res) => 
 // 3.4. حفظ الإعدادات (الأرقام المستبعدة - مجلس الإدارة فقط)
 app.post('/api/settings', authenticateRequest, requireBoardMember, (req, res) => {
   try {
-    const settings = req.body;
-    const result = reportService.saveSettings(settings);
+    const phones = req.body?.excludedPhones;
+    if (!Array.isArray(phones)) return res.status(400).json({ success: false, error: 'قايمة الأرقام مش صالحة.' });
+    // بنغير الأرقام بس، وأي إعداد تاني في الملف بيفضل زي ما هو.
+    const excludedPhones = [...new Set(phones.map(p => String(p || '').trim()).filter(Boolean))];
+    const result = reportService.saveSettings({ ...reportService.loadSettings(), excludedPhones });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -257,6 +288,36 @@ app.get('/api/stats', authenticateRequest, async (req, res) => {
     const allowedAccounts = req.user.isBoardMember || req.user.allAccounts ? null : req.user.allowedAccounts;
     const stats = await reportService.getTodayStats(date || null, accountId || null, period || 'today', allowedAccounts);
     res.json({ success: true, stats });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3.5.1. حركة الفترة للواجهة الجديدة (قراءة بس، من غير أي تحليل)
+app.get('/api/activity', authenticateRequest, async (req, res) => {
+  try {
+    const accountId = req.query.accountId || null;
+    const allowed = allowedAccountsFor(req);
+    if (accountId && allowed && !allowed.includes(String(accountId))) {
+      return res.status(403).json({ success: false, error: 'السيلز ده مش متاح لحسابك.' });
+    }
+    const activity = await reportService.getPeriodActivity({ period: req.query.period, accountId, allowedAccountIds: allowed });
+    res.json({ success: true, ...activity });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3.5.2. فويسات الفترة للواجهة الجديدة (قراءة بس)
+app.get('/api/voices', authenticateRequest, async (req, res) => {
+  try {
+    const accountId = req.query.accountId || null;
+    const allowed = allowedAccountsFor(req);
+    if (accountId && allowed && !allowed.includes(String(accountId))) {
+      return res.status(403).json({ success: false, error: 'السيلز ده مش متاح لحسابك.' });
+    }
+    const voices = await reportService.getPeriodVoices({ period: req.query.period, accountId, allowedAccountIds: allowed });
+    res.json({ success: true, voices });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -337,6 +398,16 @@ app.get('/api/test-gemini', authenticateRequest, requireBoardMember, async (req,
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/test-connection', authenticateRequest, requireBoardMember, async (req, res) => {
+  try {
+    const result = await reportService.testGeminiConnection();
+    res.json(result.success ? { success: true } : { success: false, error: result.message });
+  } catch (err) {
+    console.error('[Connection] test failed:', err.message);
+    res.status(500).json({ success: false, error: 'تعذر الفحص' });
   }
 });
 
@@ -494,7 +565,7 @@ app.get('/api/export/:kind', authenticateRequest, async (req, res) => {
   } catch (err) {
     console.error('[Export] failed:', err.message);
     if (!res.headersSent) res.status(500).json({ success: false, error: err.message });
-    else res.end();
+    else res.destroy(); // الملف ناقص، فالتحميل لازم يفشل بدل ما يبان كامل
   }
 });
 
@@ -503,8 +574,12 @@ app.post('/api/qc-backfill', authenticateRequest, (req, res) => {
   if (!req.user.isBoardMember) return res.status(403).json({ success: false, error: 'متاح لأعضاء مجلس الإدارة فقط' });
   res.json({ success: true, state: reportService.startQcBackfill({ days: Number(req.body?.days) || 365 }) });
 });
-app.get('/api/qc-backfill', authenticateRequest, (req, res) => {
-  res.json({ success: true, state: reportService.getQcBackfillState() });
+app.get('/api/qc-backfill', authenticateRequest, requireBoardMember, async (req, res) => {
+  try {
+    res.json({ success: true, state: reportService.getQcBackfillState(), pending: await reportService.countPendingQc({ days: 365 }) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // 3.15.1.1. أسئلة الطلاب اللي ملهاش إجابة (أو إجابتها مش في الـ Playbook)

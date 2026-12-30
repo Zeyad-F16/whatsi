@@ -1324,7 +1324,7 @@ async function downloadExport(btn, kind, accountId) {
 }
 
 async function startQcBackfill(btn) {
-  if (!confirm('هيتم تقييم كل الشاتات القديمة اللي اتسحبت (آخر سنة) في الخلفية. ده بيستهلك من رصيد Gemini (تقريبًا نص سنت لكل شات). تكمل؟')) return;
+  if (!confirm('هيتم تقييم كل الشاتات القديمة اللي اتسحبت (آخر سنة) في الخلفية. التكلفة تقريبًا نص سنت لكل شات. تكمل؟')) return;
   const res = await fetch('/api/qc-backfill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 365 }) });
   const data = await res.json();
   if (!data.success) { alert(data.error || 'تعذر البدء'); return; }
@@ -1857,14 +1857,14 @@ window.saveInternalSettings = async function() {
 };
 
 window.testGeminiConnection = async function() {
-  showToast('جاري فحص اتصال Gemini AI...', 'info');
+  showToast('جاري فحص اتصال واتسي', 'info');
   try {
     const res = await fetch('/api/test-gemini');
     const data = await res.json();
     if (data.success) {
-      showToast(`✅ الاتصال ناجح: ${data.message || 'النموذج جاهز'}`, 'success');
+      showToast(`${data.message || 'واتسي متصل وجاهز.'}`, 'success');
     } else {
-      showToast(`❌ فشل الاتصال: ${data.error || 'خطأ'}`, 'error');
+      showToast(`${data.message || data.error || 'واتسي مش متصل. جرّب تاني.'}`, 'error');
     }
   } catch (err) {
     showToast(`❌ خطأ: ${err.message}`, 'error');
@@ -1963,16 +1963,16 @@ const EXTRA_TAG_KINDS = new Set(['bonus', 'overtime', 'outside']);
 function shiftTags(d) {
   const list = (d.tags || []).filter(x => !EXTRA_TAG_KINDS.has(x.kind));
   if (list.length) return list;
-  return [{ cls: 'dim', text: d.isWorkDay ? '—' : 'إجازة (الجمعة)' }];
+  return [{ cls: 'dim', text: d.isWorkDay ? '—' : 'إجازة' }];
 }
 function renderAttendance(data) {
   const reps = (data.reps || []).filter(r => r.totals.salesMsgs || r.totals.customerMsgs);
   if (!reps.length) return '<p class="qcx-empty">مفيش رسايل في الفترة دي.</p>';
   const dur = m => !m ? '—' : m < 60 ? `${m} د` : `${Math.floor(m / 60)} س${m % 60 ? ` ${m % 60} د` : ''}`;
   const daysAr = n => n === 1 ? 'يوم واحد' : n === 2 ? 'يومين' : n <= 10 ? `${n} أيام` : `${n} يوم`;
-  const policy = data.policy || { start: '10:00 ص', end: '6:00 م', offDay: 'الجمعة', graceMin: 15, idleGapMin: 30 };
-  return `<p class="att-note">الشيفت من ${escapeHtml(policy.start)} لـ ${escapeHtml(policy.end)} و${escapeHtml(policy.offDay)} إجازة، بتوقيت القاهرة (اليوم بيبدأ 12 ص).
-    <b class="att-c-bonus">بونص</b> = وقت الشغل الفعلي قبل 10 · <b class="att-c-ot">أوفر تايم</b> = وقت الشغل الفعلي بعد 6 أو بالليل أو يوم الجمعة (الرسايل اللي بينها أقل من 15 د تتحسب شغل متصل) ·
+  const policy = data.policy || { graceMin: 15, idleGapMin: 30 };
+  return `<p class="att-note">كل سيلز بيتحسب بمواعيده وأيام شغله، بتوقيت القاهرة.
+    <b class="att-c-bonus">بونص</b> = وقت الشغل الفعلي قبل ميعاده · <b class="att-c-ot">أوفر تايم</b> = وقت الشغل الفعلي بعد ميعاده أو بالليل أو يوم إجازته (الرسايل اللي بينها أقل من 15 د تتحسب شغل متصل) ·
     <b class="att-c-bad">خصم</b> = تأخير أكتر من ${policy.graceMin} د، أو تكاسل (${policy.idleGapMin} د أو أكتر جوه الشيفت مبعتش فيها ولا رسالة وفي طالب مستني رد)، أو غياب.</p>` + reps.map(rep => {
     const t = rep.totals;
     const rows = rep.days.map(d => `<tr class="${!d.isWorkDay && !d.salesMsgs ? 'att-dim' : ''}">
@@ -1987,7 +1987,7 @@ function renderAttendance(data) {
       <div class="att-head">
         <div><h4>${escapeHtml(rep.accountName)}</h4><small>${rep.trackedFrom && data.days && rep.trackedFrom > data.days[0] ? `المراقبة بدأت ${escapeHtml(rep.trackedFrom.split('-').reverse().join('/'))} · ` : ''}اشتغل ${t.daysWorked} من ${t.workDays} يوم عمل</small></div>
       </div>
-      <h5 class="att-section">🏢 الشغل جوه الشيفت (من ${escapeHtml(policy.start)} لـ ${escapeHtml(policy.end)})</h5>
+      <h5 class="att-section">🏢 الشغل جوه الشيفت (من ${escapeHtml(rep.schedule.startLabel)} لـ ${escapeHtml(rep.schedule.endLabel)})</h5>
       <div class="att-kpis att-kpis-row">
           <span>متوسط أول رسالة في الشيفت <b>${t.avgShiftFirst || '—'}</b></span>
           <span>متوسط آخر رسالة في الشيفت <b>${t.avgShiftLast || '—'}</b></span>
@@ -1997,13 +1997,13 @@ function renderAttendance(data) {
           <span class="${t.absentDays ? 'bad' : ''}">غياب <b>${t.absentDays || '—'}</b></span>
           <span>ساكت من غير تكاسل <b>${dur((t.shiftSplit || {}).quietMin)}</b></span>
       </div>
-      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة في الشيفت</th><th>آخر رسالة في الشيفت</th><th>الحالة</th><th>ساعات العمل (من 10 ص لـ 6 م)</th><th>شاتات في الشيفت</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
+      <table class="att-table"><thead><tr><th>اليوم</th><th>أول رسالة في الشيفت</th><th>آخر رسالة في الشيفت</th><th>الحالة</th><th>ساعات العمل</th><th>شاتات في الشيفت</th><th>سرعة الرد</th></tr></thead><tbody>${rows}</tbody></table>
       <small class="att-note">المربعات بتتلون أخضر لو الساعة فيها ولو رسالة واحدة، فالساعة ممكن تكون خضرا وفيها تكاسل. الوقت الحقيقي بالدقايق في الجدول اللي تحت.</small>
       ${shiftTimelineHtml(rep, dur, escapeHtml)}
       <h5 class="att-section att-section-ot">⏰ البونص والأوفر تايم (الشغل برة مواعيد العمل)</h5>
       <div class="att-kpis att-kpis-row">
-          <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل 10 <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
-          <span class="${t.overtimeDays ? 'ot' : ''}">أوفر تايم: اشتغل بعد 6 أو بالليل أو الجمعة <b>${t.overtimeDays ? `${dur(t.overtimeMin)}</b> <small>في ${daysAr(t.overtimeDays)}</small>` : '—</b>'}</span>
+          <span class="${t.bonusDays ? 'bonus' : ''}">بونص: اشتغل قبل ميعاده <b>${t.bonusDays ? `${dur(t.bonusMin)}</b> <small>في ${daysAr(t.bonusDays)}</small>` : '—</b>'}</span>
+          <span class="${t.overtimeDays ? 'ot' : ''}">أوفر تايم: اشتغل بعد ميعاده أو بالليل أو يوم الإجازة <b>${t.overtimeDays ? `${dur(t.overtimeMin)}</b> <small>في ${daysAr(t.overtimeDays)}</small>` : '—</b>'}</span>
           <span>إجمالي الشغل الفعلي برة المواعيد <b>${dur(t.outsideWorkMin)}</b> <small>${t.outsideMsgs || 0} رسالة</small></span>
           <span class="${t.outsideChats ? 'ot' : ''}">شاتات برة المواعيد <b>${t.outsideChats || '—'}</b></span>
       </div>

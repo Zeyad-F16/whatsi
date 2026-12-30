@@ -4,3 +4,4 @@ audio_messages
 .env
 # بيانات حساب الاختبار المحلي
 scripts/.local-test-credentials
+web/dist

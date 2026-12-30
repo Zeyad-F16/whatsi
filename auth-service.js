@@ -204,10 +204,10 @@ async function listUsers() {
  */
 async function createUser({ username, password, name = '', role = ROLES.SALES_MANAGER_QC, allAccounts = false, allowedAccounts = [] }) {
   if (!username || !String(username).trim()) {
-    throw new Error('اسم المستخدم مطلوب');
+    throw new Error('اكتب اسم المستخدم.');
   }
   if (!password || String(password).length < 4) {
-    throw new Error('كلمة السر يجب ألا تقل عن 4 أحرف');
+    throw new Error('كلمة السر لازم تبقى 4 حروف أو أكتر.');
   }
 
   const cleanUsername = String(username).trim();
@@ -223,7 +223,7 @@ async function createUser({ username, password, name = '', role = ROLES.SALES_MA
   });
 
   if (existing) {
-    throw new Error('اسم المستخدم مستخدم بالفعل، اختر اسماً آخر');
+    throw new Error('اسم المستخدم ده محجوز. اختار اسم تاني.');
   }
 
   const normRole = normalizeRole(role);
@@ -246,7 +246,7 @@ async function createUser({ username, password, name = '', role = ROLES.SALES_MA
 /**
  * تعديل مستخدم
  */
-async function updateUser(id, { password, name, role, allAccounts, allowedAccounts }) {
+async function updateUser(id, { password, name, role, allAccounts, allowedAccounts }, currentUserId = null) {
   const userId = Number(id);
   if (!userId) throw new Error('معرف المستخدم غير صالح');
 
@@ -255,7 +255,7 @@ async function updateUser(id, { password, name, role, allAccounts, allowedAccoun
     where: { id: userId }
   });
 
-  if (!user) throw new Error('المستخدم غير موجود');
+  if (!user) throw new Error('المستخدم ده مش موجود. حدّث الصفحة.');
 
   const dataToUpdate = {};
 
@@ -270,6 +270,11 @@ async function updateUser(id, { password, name, role, allAccounts, allowedAccoun
   const effectiveRole = dataToUpdate.role || normalizeRole(user.role);
   const isBoard = effectiveRole === ROLES.BOARD_MEMBER;
 
+  // اللي بيغير دوره بنفسه ممكن يقفل الإعدادات على الكل. لازم عضو تاني يعملها.
+  if (!isBoard && normalizeRole(user.role) === ROLES.BOARD_MEMBER && userId === Number(currentUserId)) {
+    throw new Error('مينفعش تشيل نفسك من مجلس الإدارة. خلي عضو تاني يعملها.');
+  }
+
   if (isBoard) {
     dataToUpdate.allAccounts = true;
     dataToUpdate.allowedAccounts = [];
@@ -282,7 +287,8 @@ async function updateUser(id, { password, name, role, allAccounts, allowedAccoun
     }
   }
 
-  if (password && String(password).trim().length >= 4) {
+  if (password) {
+    if (String(password).trim().length < 4) throw new Error('كلمة السر لازم تبقى 4 حروف أو أكتر.');
     dataToUpdate.password = hashPassword(password);
   }
 
@@ -302,7 +308,7 @@ async function deleteUser(id, currentUserId) {
   if (!userId) throw new Error('معرف المستخدم غير صالح');
 
   if (userId === Number(currentUserId)) {
-    throw new Error('لا يمكنك حذف حسابك الحالي');
+    throw new Error('مينفعش تحذف حسابك وانت داخل بيه.');
   }
 
   const prisma = db.getPrisma();
@@ -310,7 +316,7 @@ async function deleteUser(id, currentUserId) {
     where: { id: userId }
   });
 
-  if (!user) throw new Error('المستخدم غير موجود');
+  if (!user) throw new Error('المستخدم ده مش موجود. حدّث الصفحة.');
 
   // التأكد من عدم حذف آخر عضو مجلس إدارة
   if (normalizeRole(user.role) === ROLES.BOARD_MEMBER) {
@@ -322,7 +328,7 @@ async function deleteUser(id, currentUserId) {
       }
     });
     if (boardCount <= 1) {
-      throw new Error('لا يمكن حذف آخر عضو مجلس إدارة في النظام');
+      throw new Error('ده آخر حساب لمجلس الإدارة، فمينفعش يتحذف.');
     }
   }
 

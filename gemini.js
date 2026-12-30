@@ -203,7 +203,7 @@ async function callWithFallback({ task, callType, accountId = null, audioInput =
           status: response ? 'invalid_response' : 'failed', error: err });
         console.warn(`[Gemini] ${callType} on ${model} failed (${kind}): ${String(err.message).slice(0, 160)}`);
         if (kind === 'bad_thinking' && useThinking) { useThinking = false; continue; }
-        if (kind === 'auth') return { success: false, error: 'مفتاح Gemini غير صالح أو بدون صلاحية. راجع GEMINI_API_KEY.', fatal: true };
+        if (kind === 'auth') return { success: false, error: 'واتسي مش قادر يوصل لخدمة التحليل. بلّغ المسؤول التقني يراجع إعدادات السيرفر.', fatal: true, stopBatch: true };
         if (kind === 'missing_model') { cooldownUntil.set(model, Date.now() + MODEL_LIST_TTL_MS); break; }
         if (kind === 'quota') { cooldownUntil.set(model, Date.now() + 60000); break; }
         if (kind === 'transient') {
@@ -216,15 +216,17 @@ async function callWithFallback({ task, callType, accountId = null, audioInput =
       }
     }
   }
-  return { success: false, error: friendlyError(lastError) };
+  // stopBatch: الحصة خلصت، فمفيش فايدة نكمل باقي الشاتات في نفس الدورة.
+  const lastKind = lastError ? (lastError.kind || classifyError(lastError)) : '';
+  return { success: false, error: friendlyError(lastError), stopBatch: lastKind === 'quota' };
 }
 
 function friendlyError(err) {
-  const msg = err ? String(err.message || err) : 'خطأ غير معروف في الاتصال';
   const kind = err ? (err.kind || classifyError(err)) : 'transient';
-  if (kind === 'quota') return 'تم استهلاك الحصة المتاحة من Gemini مؤقتًا على كل الموديلات. أعد المحاولة بعد دقيقة.';
-  if (kind === 'transient') return 'تشهد خوادم الذكاء الاصطناعي ضغطًا مؤقتًا (High Traffic). أعد المحاولة بعد ثوانٍ قليلة.';
-  return msg;
+  if (kind === 'quota') return 'واتسي وصل لحد التحليل المؤقت. جرّب تاني بعد دقيقة.';
+  if (kind === 'transient') return 'واتسي عليه ضغط دلوقتي. جرّب تاني بعد ثواني.';
+  // التفاصيل التقنية (واسم المزود) في الـ log بس، والمستخدم بيشوف رسالة مفهومة.
+  return 'واتسي معرفش يكمل التحليل. جرّب تاني، ولو اتكررت بلّغ المسؤول التقني.';
 }
 
 function parseJson(response, validate) {
@@ -574,7 +576,7 @@ ${formatChatForQc(messages, customerName) || 'لا توجد رسائل مسجل�
     } }),
     parse: response => parseJson(response, out => typeof out.brief !== 'string' || !Array.isArray(out.axes) ? 'استجابة تقييم الشات غير مكتملة' : null)
   });
-  if (result.success === false) return { success: false, error: result.error || 'تعذر تقييم الشات عبر الموديلات المتاحة' };
+  if (result.success === false) return { success: false, error: result.error || 'واتسي معرفش يقيّم الشات ده. جرّب تاني.', stopBatch: result.stopBatch };
   const { brief, model, ...qc } = result;
   return { success: true, brief: String(brief || '').trim(), qc: normalizeChatQc(qc), model };
 }
@@ -630,7 +632,7 @@ async function transcribeAudio(filePath, sender, repName, customerName, accountI
       return { transcript: (transcriptMatch ? transcriptMatch[1] : transcriptFallback).trim(), toneAnalysis: toneAnalysis || null, rawResponse: fullText };
     }
   });
-  if (result.success === false) return { success: false, error: result.error || 'تعذر تحليل الصوت بواسطة الموديلات المتاحة' };
+  if (result.success === false) return { success: false, error: result.error || 'واتسي معرفش يفرّغ الفويس ده.' };
   return { success: true, ...result };
 }
 
@@ -641,8 +643,8 @@ async function testConnection() {
     buildRequest: () => ({ contents: 'قل "مرحباً! اتصال Gemini يعمل بنجاح." فقط.', config: { maxOutputTokens: 50 } }),
     parse: response => ({ text: String(response.text || '').trim() })
   });
-  if (result.success === false) return { success: false, message: result.error || 'تعذر الاتصال بجميع الموديلات' };
-  return { success: true, message: `${result.text} (الموديل: ${result.model})`, model: result.model, models: getModelStatus() };
+  if (result.success === false) return { success: false, message: result.error || 'واتسي مش متصل. جرّب تاني.' };
+  return { success: true, message: 'واتسي متصل وجاهز.', model: result.model, models: getModelStatus() };
 }
 
 /** حالة كل موديل (للمراقبة): متاح أم في فترة راحة ولمدة كام ثانية. */
