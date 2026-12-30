@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getToken } from './api';
+import { api } from './api';
 
 const REFRESH_GAP = 20_000;
 const POLL = 90_000;
@@ -16,21 +16,32 @@ export function useLive() {
     let queued: number | undefined;
     let dropTimer: number | undefined;
     let poll: number | undefined;
+    let retry: number | undefined;
+    let turn = 0; // رقم المحاولة: تذكرة وصلت بعد ما التاب استخبى متفتحش اتصال
     const bump = () => { last = Date.now(); setVersion((v) => v + 1); };
     const schedule = () => { queued ??= window.setTimeout(() => { queued = undefined; bump(); }, Math.max(1000, last + REFRESH_GAP - Date.now())); };
 
+    const lost = () => { dropTimer ??= window.setTimeout(() => setOffline(true), 10_000); };
     const stop = () => {
+      turn++;
+      window.clearTimeout(retry);
       source?.close();
       source = undefined;
       window.clearInterval(poll);
+      poll = undefined;
       window.clearTimeout(queued);
       window.clearTimeout(dropTimer);
       queued = undefined;
       dropTimer = undefined;
     };
-    const start = () => {
-      if (source || document.hidden) return;
-      source = new EventSource(`/api/live-stream?token=${encodeURIComponent(getToken() ?? '')}`);
+    // التذكرة بتتستخدم مرة واحدة، فكل اتصال (أو رجوع بعد انقطاع) بياخد واحدة جديدة.
+    const connect = async () => {
+      const mine = ++turn;
+      const again = () => { lost(); window.clearTimeout(retry); retry = window.setTimeout(() => void connect(), 5000); };
+      let ticket: string;
+      try { ({ ticket } = await api<{ ticket: string }>('/live-stream/ticket', { method: 'POST' })); } catch { if (mine === turn) again(); return; }
+      if (mine !== turn) return;
+      source = new EventSource(`/api/live-stream?ticket=${encodeURIComponent(ticket)}`);
       source.onopen = () => {
         window.clearTimeout(dropTimer);
         dropTimer = undefined;
@@ -41,10 +52,14 @@ export function useLive() {
         if (type === 'new_events' || type === 'batch_unread_updated') schedule();
       };
       // انقطاع ثواني عادي وبيرجع لوحده، فمبنقولش غير لو طوّل.
-      source.onerror = () => { dropTimer ??= window.setTimeout(() => setOffline(true), 10_000); };
+      source.onerror = () => { source?.close(); source = undefined; again(); };
+    };
+    const start = () => {
+      if (poll || document.hidden) return;
+      void connect();
       poll = window.setInterval(bump, POLL);
     };
-    const resume = () => { if (!source && !document.hidden) { start(); schedule(); } };
+    const resume = () => { if (!poll && !document.hidden) { start(); schedule(); } };
     const toggle = () => (document.hidden ? stop() : resume());
 
     start();

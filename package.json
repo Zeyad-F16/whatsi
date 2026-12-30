@@ -13,7 +13,8 @@
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev --skip-generate",
     "db:status": "prisma migrate status",
-    "db:seed:demo": "node scripts/seed-demo.js"
+    "db:seed:demo": "node scripts/seed-demo.js",
+    "test": "node --test tests/"
   },
   "keywords": [],
   "author": "",

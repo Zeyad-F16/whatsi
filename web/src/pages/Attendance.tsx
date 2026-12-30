@@ -134,8 +134,8 @@ function TeamMap({ reps, days, dimmed, onOpen, onRep }: { reps: AttendanceRep[];
   const roomy = days.length <= 8;
   return (
     <>
-      <div className="overflow-x-auto">
-        <table className={`w-full table-fixed border-separate border-spacing-1 ${roomy ? 'min-w-184' : 'min-w-240'}`}>
+      <div className="relative overflow-x-auto">
+        <table className={`w-full table-fixed border-separate border-spacing-1 ${roomy ? 'min-w-184' : 'min-w-240 pointer-coarse:min-w-340'}`}>
           <thead>
             <tr className="text-xs text-muted"><th className="sticky start-0 z-10 w-28 bg-surface sm:w-36"><span className="sr-only">السيلز</span></th>
               {days.map((d) => <th key={d} scope="col" className="pb-1 font-normal tabular-nums">{roomy ? <>{dayName(d)}<span className="block">{dayShort(d)}</span></> : <><span className="sr-only">{dayLong(d)}</span><span aria-hidden="true">{Number(d.slice(8))}</span></>}</th>)}</tr>
@@ -160,7 +160,7 @@ function TeamMap({ reps, days, dimmed, onOpen, onRep }: { reps: AttendanceRep[];
         </table>
       </div>
       <ul className="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">
-        {[['bg-mark', 'في ميعاده'], ['bg-mark-bad', 'تأخير أو تكاسل'], ['bg-danger-soft border border-mark-bad', 'غياب'], ['bg-mark-2', 'مشي بدري'], ['bg-mark-3', 'اشتغل في الإجازة'], ['bg-track', 'إجازة']].map(([dot, label]) => <li key={label} className="flex items-center gap-2"><span className={`size-2 rounded-full ${dot}`} />{label}</li>)}
+        {[['bg-mark', 'في ميعاده'], ['bg-mark-bad', 'تأخير أو تكاسل'], ['bg-danger-soft border border-mark-bad', 'غياب'], ['bg-warning-soft border border-field', 'واتسي مقفول'], ['bg-mark-2', 'مشي بدري'], ['bg-mark-3', 'اشتغل في الإجازة'], ['bg-track', 'إجازة']].map(([dot, label]) => <li key={label} className="flex items-center gap-2"><span className={`size-2 rounded-full ${dot}`} />{label}</li>)}
       </ul>
     </>
   );
@@ -183,7 +183,7 @@ function TeamTable({ reps, onRep }: { reps: AttendanceRep[]; onRep: (id: string)
                 <td className="px-3 py-3 whitespace-nowrap">{t.avgShiftLast}</td>
                 <td className="px-3 py-3 whitespace-nowrap">{t.shiftWorkMin ? brief(t.shiftWorkMin) : <span className="text-muted">—</span>}</td>
                 {cell(t.lateDays, t.lateMin, true)}{cell(t.slackDays, t.slackMin, true)}
-                <td className="px-3 py-3 whitespace-nowrap">{t.absentDays ? <span className="font-medium text-danger">{daysCount(t.absentDays)}</span> : <span className="text-muted">—</span>}</td>
+                <td className="px-3 py-3 whitespace-nowrap">{t.absentDays ? <span className="font-medium text-danger">{daysCount(t.absentDays)}</span> : <span className="text-muted">—</span>}{!!t.offlineDays && <span className="block text-xs text-muted">واتسي مقفول {daysCount(t.offlineDays)}</span>}</td>
                 {cell(t.bonusDays, t.bonusMin)}{cell(t.overtimeDays, t.overtimeMin)}
               </tr>
             );
@@ -257,6 +257,7 @@ function DayDetail({ rep, day, policy }: { rep: AttendanceRep; day: Day; policy:
           <Pill tone={state.tone}>{state.label}</Pill>
         </div>
         {day.absent && <p className="mt-4 rounded-md bg-danger-soft px-3.5 py-2.5 text-danger">{day.customerMsgs ? 'طلاب بعتوله ومردش على حد طول اليوم.' : 'مفيش أي رسايل. غايب، أو برنامج واتسي كان مقفول عنده.'}</p>}
+        {day.offline && <p className="mt-4 rounded-md bg-warning-soft px-3.5 py-2.5 text-warning">مفيش رسايل، وبرنامج واتسي مكانش شغال أو مش متأكدين إنه كان شغال. اليوم مش محسوب غياب، راجع معاه.</p>}
         <dl className="mt-5 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3">
           {([['أول رسالة', day.firstLabel], ['آخر رسالة', day.lastLabel], ...facts, ['شغل فعلي في الشيفت', day.shiftWorkMin ? brief(day.shiftWorkMin) : '—'], ['شاتات', num(day.chats)], ['بيرد في', day.medianReplyMin === null ? '—' : day.medianReplyMin < 1 ? 'أقل من دقيقة' : brief(day.medianReplyMin)]] as [string, string, boolean?][]).map(([label, value, bad]) => (
             <div key={label}><dt className="text-xs text-muted">{label}</dt><dd className={`text-base font-medium ${bad ? 'text-danger' : ''}`}>{value}</dd></div>

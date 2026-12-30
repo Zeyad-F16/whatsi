@@ -57,7 +57,7 @@ export function UserForm({ user, accounts, onClose, onSaved }: { user: SystemUse
   const save = async () => {
     if (!form.username.trim()) throw new Error('اكتب اسم المستخدم.');
     if (!user && !form.password) throw new Error('اكتب كلمة سر للمستخدم.');
-    if (form.password && form.password.trim().length < 4) throw new Error('كلمة السر لازم تبقى 4 حروف أو أكتر.');
+    if (form.password && (form.password.length < 8 || !/\p{L}/u.test(form.password) || !/\d/.test(form.password))) throw new Error('كلمة السر لازم تبقى 8 حروف أو أكتر، وفيها حروف وأرقام.');
     if (!board && !form.all && !form.allowed.length) throw new Error('اختار سيلز واحد على الأقل، أو خليه يشوف الكل.');
     const body = { username: form.username.trim(), name: form.name.trim() || form.username.trim(), role: form.role, allAccounts: board || form.all, allowedAccounts: board || form.all ? [] : form.allowed, ...(form.password ? { password: form.password } : {}) };
     await api(user ? `/users/${user.id}` : '/users', { method: user ? 'PUT' : 'POST', body });
@@ -77,7 +77,7 @@ export function UserForm({ user, accounts, onClose, onSaved }: { user: SystemUse
         <TextField label="اسم المستخدم" placeholder="بيدخل بيه" dir={form.username ? 'ltr' : undefined} autoComplete="off" disabled={!!user} value={form.username} onChange={(e) => set({ username: e.target.value })} />
         {user && <p className="mt-1.5 text-xs text-muted">اسم المستخدم مبيتغيرش بعد الإضافة.</p>}
       </div>
-      <TextField label={user ? 'كلمة سر جديدة' : 'كلمة السر'} placeholder={user ? 'سيبها فاضية لو مش هتغيرها' : '4 حروف أو أكتر'} type={visible ? 'text' : 'password'} autoComplete="new-password" value={form.password} onChange={(e) => set({ password: e.target.value })}
+      <TextField label={user ? 'كلمة سر جديدة' : 'كلمة السر'} placeholder={user ? 'سيبها فاضية لو مش هتغيرها' : '8 أو أكتر، حروف وأرقام'} type={visible ? 'text' : 'password'} autoComplete="new-password" value={form.password} onChange={(e) => set({ password: e.target.value })}
         action={<IconButton label={visible ? 'إخفاء كلمة السر' : 'إظهار كلمة السر'} onClick={() => setVisible((v) => !v)}>{visible ? <EyeOff size={18} /> : <Eye size={18} />}</IconButton>} />
       <div>
         <p className="mb-2 font-medium">الدور</p>

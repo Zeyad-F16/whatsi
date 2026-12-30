@@ -9,7 +9,8 @@ module.exports = {
       env: {
         NODE_ENV: 'production',
         PORT: 3050,
-        HOST: '0.0.0.0'
+        // الموقع يسمع على الجهاز بس؛ الدخول من برة عن طريق Nginx بـ HTTPS
+        HOST: '127.0.0.1'
       }
     }
   ]

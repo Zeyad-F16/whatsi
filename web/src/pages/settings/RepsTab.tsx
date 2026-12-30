@@ -18,7 +18,7 @@ export type Account = { id: string; name: string; schedule?: Schedule | null };
 
 // الأسبوع بيبدأ السبت. الأرقام زي ما السيرفر بيخزنها (الأحد = 0).
 const WEEK = [[6, 'السبت'], [0, 'الأحد'], [1, 'الاثنين'], [2, 'الثلاثاء'], [3, 'الأربعاء'], [4, 'الخميس'], [5, 'الجمعة']] as const;
-const DEFAULT = { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
+const DEFAULT = { enabled: true, start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
 const full = (s?: Schedule | null) => ({ enabled: s?.enabled !== false, start: s?.start || DEFAULT.start, end: s?.end || DEFAULT.end, workDays: s?.workDays?.length ? s.workDays.map(Number) : DEFAULT.workDays });
 const toMin = (time: string) => { const [h, m] = time.split(':').map(Number); return h * 60 + m; };
 const lengthOf = (start: string, end: string) => (toMin(end) - toMin(start) + 1440) % 1440;
@@ -93,7 +93,7 @@ export function RepForm({ account, onClose, onSaved }: { account: Account | null
     <FormDrawer title={account ? `تعديل ${account.name}` : 'إضافة سيلز'} save={account ? 'حفظ التعديلات' : 'إضافة السيلز'} dirty={JSON.stringify(form) !== JSON.stringify(first)} onSave={save} onClose={onClose}>
       <TextField label="الاسم" placeholder="اسم السيلز" autoFocus={!account} maxLength={60} value={form.name} onChange={(e) => set({ name: e.target.value })} />
       <div className="flex items-center justify-between gap-4">
-        <div><p id="has-hours" className="font-medium">ليه مواعيد محددة</p><p className="text-xs text-muted">{enabled ? 'سرعة الرد بتتحسب جوه المواعيد بس.' : 'سرعة الرد هتتحسب طول اليوم، والحضور من 10:00 ص لـ 7:00 م.'}</p></div>
+        <div><p id="has-hours" className="font-medium">ليه مواعيد محددة</p><p className="text-xs text-muted">{enabled ? 'سرعة الرد بتتحسب جوه المواعيد بس.' : 'سرعة الرد هتتحسب طول اليوم، والحضور من 10:00 ص لـ 6:00 م.'}</p></div>
         <button type="button" role="switch" aria-checked={enabled} aria-labelledby="has-hours" onClick={() => set({ enabled: !enabled })} className={`relative flex h-7 w-12 shrink-0 pointer-coarse:after:absolute pointer-coarse:after:-inset-2 items-center rounded-full p-1 transition-colors ${enabled ? 'justify-end bg-action' : 'justify-start bg-mark-2'}`}><motion.span layout transition={{ duration: 0.15 }} className="size-5 rounded-full bg-surface" /></button>
       </div>
       {enabled && (

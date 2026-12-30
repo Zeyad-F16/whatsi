@@ -263,6 +263,8 @@ async function assertNoRealData(prisma) {
 }
 
 async function clearDemo(prisma) {
+  await prisma.$executeRaw`DELETE FROM chat_qc WHERE account_id LIKE 'demo-%'`;
+  await prisma.$executeRaw`DELETE FROM account_uptime WHERE account_id LIKE 'demo-%'`;
   const demo = { accountId: { startsWith: 'demo-' } };
   await prisma.$transaction([
     prisma.message.deleteMany({ where: demo }),
@@ -426,6 +428,18 @@ async function main() {
       qcEvaluatedAt: new Date(Math.min(NOW, last + 50 * MIN)), qcSourceAt: new Date(last), playbookVersion: PLAYBOOK_VERSION
     };
   }) });
+
+  await prisma.$executeRaw`
+    INSERT INTO chat_qc (account_id, chat_id, account_name, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version)
+    SELECT account_id, chat_id, last_account_name, qc_score, qc_payload, qc_evaluated_at, qc_source_at, playbook_version FROM customer_profiles WHERE account_id LIKE 'demo-%'`;
+  // البرنامج كان متصل طول الفترة، ماعدا يوم 16 عند يوسف: غيابه فيه مش محسوب عليه.
+  for (const rep of REPS) {
+    await prisma.$executeRaw`
+      INSERT INTO account_uptime (account_id, bucket_at)
+      SELECT ${rep.id}, t FROM generate_series(${new Date(midnightOf(HISTORY_DAYS))}::timestamptz, ${new Date(Math.floor(NOW / 300000) * 300000)}::timestamptz, INTERVAL '5 minutes') t
+      WHERE NOT (${rep.id} = 'demo-youssef' AND t >= ${new Date(midnightOf(16))}::timestamptz AND t < ${new Date(midnightOf(15))}::timestamptz)
+      ON CONFLICT DO NOTHING`;
+  }
 
   // الدرجة اليومية لكل سيلز + استهلاك Gemini تقديري
   const improvements = ['تحديد خطوة تالية بميعاد في آخر كل محادثة.', 'اكتشاف صاحب القرار بدري.', 'متابعة تضيف قيمة بدل «ها عملت إيه؟».', 'الالتزام بأسعار الباقات المعتمدة.'];

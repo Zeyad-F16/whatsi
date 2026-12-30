@@ -218,7 +218,7 @@ async function saveAccounts(accounts) {
 }
 
 // مواعيد السيلز اللي لسه محدش حددله مواعيد. نفس اللي بيظهر في شاشة المواعيد.
-const DEFAULT_SCHEDULE = { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
+const DEFAULT_SCHEDULE = { enabled: true, start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
 function getAccountScheduleMapSync() {
   try {
     const p = getAccountsFilePath();
@@ -325,41 +325,8 @@ function buildAudioEvidence(audioRows) {
   });
 }
 
-function buildAudioSummary(audioRows) {
-  if (!audioRows || audioRows.length === 0) return 'لا توجد تسجيلات صوتية مسجلة في هذه الفترة.';
-  const lines = audioRows.map((audio, index) => {
-    const time = formatCairoTime(audio.timestamp);
-    const sender = audio.sender === 'sales' ? `السيلز (${audio.account_name || 'غير معروف'})` : 'العميل';
-    const student = audio.customer_name ? `العميل: ${audio.customer_name}` : `الهاتف: ${db.formatPhoneNumber(audio.customer_phone)}`;
-    const duration = audio.duration_sec ? ` [المدة: ${audio.duration_sec} ثانية]` : '';
-    if (audio.transcript) {
-      const evidence = getAudioClassification(audio.transcript, audio.tone_analysis);
-      const tone = evidence.tone ? ` | نبرة الصوت: ${evidence.tone}` : '';
-      return `[${time}] 🎤 رسالة صوتية ${index + 1} — ${sender} | ${student}${duration}\nتصنيف المحتوى: ${evidence.label}${evidence.reason ? ` (${evidence.reason})` : ''}\nالتفريغ: "${audio.transcript}"${tone}`;
-    }
-    if (new Date(audio.timestamp).getTime() < audioTimestampCutoff * 1000) {
-      return `[${time}] 🎤 رسالة صوتية ${index + 1} — ${sender} | ${student}${duration}\nℹ️ تم تجاوز تفريغها لأنها أقدم من حد بدء التطبيق`;
-    }
-    return `[${time}] 🎤 رسالة صوتية ${index + 1} — ${sender} | ${student}${duration}\n⚠️ لم يتمكن النظام من جلب ملف الصوت لتفريغه`;
-  });
-  return `═══ الرسائل الصوتية المسجلة: ${audioRows.length} رسالة ═══\n${lines.join('\n\n')}`;
-}
 
-function removeDuplicateActivitySection(text) {
-  if (!text) return text;
-  return text.replace(/\n\s*#{1,6}\s*(?:نشاط الحسابات اليومي|ملخص النشاط اليومي)[\s\S]*?(?=\n#{1,6}\s|\n---|\Z)/g, '\n').trim();
-}
 
-function hasUsefulReportAppendix(appendix) {
-  if (!appendix) return false;
-  const stripped = String(appendix).trim();
-  if (!stripped) return false;
-  const boilerplatePatterns = [
-    /^(?:لا\s+توجد\s+رسائل\s+جديدة|لا\s+يوجد\s+تحديث\s+جديد|لم\s+تطرأ\s+تغييرات|لا\s+توجد\s+إضافات)/i,
-    /^(?:التقرير\s+الحالي\s+شامل|لا\s+جديد\s+يستدعي\s+التحديث)/i
-  ];
-  return !boilerplatePatterns.some(pat => pat.test(stripped));
-}
 
 function buildCurrentMessageTimes(messages, audioRows) {
   const accountStats = new Map();
@@ -552,27 +519,7 @@ function buildEvidenceByAccount(dateStats, messages, audioRows) {
   return perAccount;
 }
 
-function applyEvidenceGate(reportText, scores, evidenceByAccount) {
-  const normalized = (scores || []).map(score => {
-    const evidence = evidenceByAccount[score.accountId];
-    if (!evidence || evidence.status === 'insufficient') {
-      return { ...score, overallScore: 0, evidenceStatus: 'insufficient', evidenceNote: evidence?.note || 'دليل غير كافٍ' };
-    }
-    return { ...score, evidenceStatus: 'sufficient', evidenceNote: evidence.note };
-  });
-  const insufficientNames = Object.values(evidenceByAccount).filter(row => row.status === 'insufficient').map(row => row.accountName);
-  let text = reportText;
-  for (const name of insufficientNames) {
-    const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const namePattern = new RegExp(`(^#{1,6}[^\\n]*${escaped}[^\\n]*\\n[\\s\\S]{0,500}?)(?:الدرجة الإجمالية|الدرجة الكلية|الدرجة)\\s*[:：]?\\s*\\d+\\s*\\/?\\s*100`, 'm');
-    text = text.replace(namePattern, `$1**التقييم: دليل غير كافٍ**`);
-  }
-  return { report: text, scores: normalized };
-}
 
-function reportStatsForEmpty(dateStats, contacts) {
-  return { ...dateStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount };
-}
 
 function buildExclusionTest() {
   const excludedPhones = getExcludedPhonesNormalized();
@@ -650,206 +597,114 @@ async function getPeriodVoices({ period = 'today', accountId = null, allowedAcco
   });
 }
 
-async function generateDailyReportInternal({ accountId, period, allowEmpty = false } = {}) {
+// التقرير اليومي بقى مبني من تقييم كل شات (مفيش طلب Gemini منفصل للتقرير):
+// درجة السيلز = متوسط درجات شاتاته، فمفيش درجتين مختلفتين قدام المدير، ومفيش تكلفة على تقرير محدش بيقراه.
+const MIN_SCORED_CHATS = 3;
+async function generateDailyReportInternal({ accountId, period, allowEmpty = false, allowedAccountIds = null } = {}) {
   await initialize();
   period = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'].includes(period) ? period : 'today';
   const cairoToday = db.getLocalDateString();
   const selectedDate = period === 'yesterday' ? shiftDateByDays(cairoToday, -1) : cairoToday;
-  const reportDate = period === 'today'
-    ? selectedDate.split('-').reverse().join('/')
-    : period === 'yesterday'
-      ? `أمس (${selectedDate.split('-').reverse().join('/')})`
-      : period === 'thisMonth'
-        ? `الشهر الحالي حتى ${formatCairoDateTime()}`
-      : period === 'last7days'
-        ? `آخر 7 أيام حتى ${formatCairoDateTime()}`
-        : `أمس واليوم حتى ${formatCairoDateTime()}`;
-
-  const cutoffDate = db.getLocalDateString(new Date(Date.now() - DATA_RETENTION_MS));
-  const cacheableDate = selectedDate > cutoffDate;
+  const reportDate = period === 'today' ? selectedDate.split('-').reverse().join('/')
+    : period === 'yesterday' ? `أمس (${selectedDate.split('-').reverse().join('/')})`
+      : period === 'thisMonth' ? `الشهر الحالي حتى ${formatCairoDateTime()}`
+        : period === 'last7days' ? `آخر 7 أيام حتى ${formatCairoDateTime()}`
+          : `أمس واليوم حتى ${formatCairoDateTime()}`;
   const isMonth = period === 'thisMonth';
-  const sourceVersion = isMonth ? '' : await db.getDailyReportRevision(accountId || null, selectedDate, period);
-  // تقرير الشهر مبني من تقييم كل شات (مش بيبعت الشهر كله لـ Gemini مرة واحدة)، فمش محتاج كاش
-  let cached = !isMonth && cacheableDate
-    ? await db.getCachedDailyReport(accountId || null, selectedDate, sourceVersion, period, true, true)
-    : null;
-
   const metricsPeriod = ['last7days', 'last48h', 'thisMonth'].includes(period) ? period : 'last48h';
-  const [messages, audioRows, dateStats, contacts, recentMessages, recentAudioRows] = await Promise.all([
+  const [messages, audioRows, dateStats, contacts, recentMessages, recentAudioRows, qcChats] = await Promise.all([
     db.getTodayMessages(accountId || null, selectedDate, period),
     db.getAudioMessages(accountId || null, selectedDate, period),
     db.getTodayStats(selectedDate, accountId || null, period),
     db.getLeadFollowupContacts(accountId || null, selectedDate, period),
     db.getTodayMessages(accountId || null, null, metricsPeriod),
-    db.getAudioMessages(accountId || null, null, metricsPeriod)
+    db.getAudioMessages(accountId || null, null, metricsPeriod),
+    getQcChats({ days: PERIOD_TO_DAYS[period], allowedAccountIds, accountId })
   ]);
 
   const now = Date.now();
   const [periodStartIso, periodEndIso] = isMonth
     ? [db.getCairoMonthStart(), new Date(now).toISOString()]
-    : (period === 'last7days' || period === 'last48h')
-      ? db.getReportRange(period)
-      : getCairoDateRange(selectedDate);
+    : (period === 'last7days' || period === 'last48h') ? db.getReportRange(period) : getCairoDateRange(selectedDate);
   const periodStart = Date.parse(periodStartIso);
   const periodEnd = Math.min(Date.parse(periodEndIso), now);
-  const observationHours = isMonth ? Math.max(24, Math.round((now - Date.parse(db.getCairoMonthStart())) / 3600000)) : (period === 'last7days' || period === 'last48h') ? Math.max(24, Math.round((now - periodStart) / 3600000)) : 24;
-  const schedules = getAccountScheduleMapSync();
+  const observationHours = Math.max(24, Math.round((now - periodStart) / 3600000));
   const isExcluded = buildExclusionTest();
-
   const validMessages = messages.filter(m => !isExcluded(m));
   const validAudioRows = audioRows.filter(a => !isExcluded(a));
-  const validRecentMessages = recentMessages.filter(m => !isExcluded(m));
-  const validRecentAudioRows = recentAudioRows.filter(a => !isExcluded(a));
-
   const unreadByChat = await loadUnreadByChat();
-  const responseMetrics = buildResponseMetrics(validRecentMessages, validRecentAudioRows, {
-    periodStart, periodEnd, now, observationHours, schedules, unreadByChat
+  const responseMetrics = buildResponseMetrics(recentMessages.filter(m => !isExcluded(m)), recentAudioRows.filter(a => !isExcluded(a)), {
+    periodStart, periodEnd, now, observationHours, schedules: getAccountScheduleMapSync(), unreadByChat
   });
   const evidenceByAccount = buildEvidenceByAccount(dateStats, validMessages, validAudioRows);
-  const manifest = db.buildReportInputManifest(validMessages, validAudioRows);
-
-  if (cached && !cached.processedManifest) {
-    if (cached._cacheSourceVersion === sourceVersion) {
-      cached.processedManifest = manifest;
-      delete cached._cacheSourceVersion;
-      delete cached._cachePromptVersion;
-      if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, cached, period);
-    } else {
-      cached = null;
-    }
-  }
-  if (cached) {
-    delete cached._cacheSourceVersion;
-    delete cached._cachePromptVersion;
-    cached.report = removeDuplicateActivitySection(cached.report);
-  }
-  if (cached?.noActivity && (messages.length > 0 || audioRows.length > 0)) cached = null;
-  if (!cached && messages.length === 0 && audioRows.length === 0 && !allowEmpty) {
-    return { success: false, error: 'لا توجد رسائل محفوظة لهذه الفترة. تأكد من أن التطبيق يعمل ويلتقط الرسائل.' };
-  }
-
-  const oldManifest = cached && cached.processedManifest || { text: {}, audio: {} };
-  const oldTextManifest = oldManifest.text || {};
-  const oldAudioManifest = oldManifest.audio || {};
-  // الأرقام المستبعدة (أرقام داخلية/اختبار) لا تُرسل لـ Gemini إطلاقًا.
-  const newMessages = validMessages.filter(row => oldTextManifest[String(row.id)] !== manifest.text[String(row.id)]);
-  const newAudioRows = validAudioRows.filter(row => oldAudioManifest[String(row.id)] !== manifest.audio[String(row.id)]);
-  const hasNewInputs = newMessages.length > 0 || newAudioRows.length > 0;
-  const messageTimesByAccount = buildCurrentMessageTimes(messages, audioRows);
   const currentStats = {
     accounts: dateStats.accounts, chats: dateStats.chats, total_messages: dateStats.total_messages,
     sales_messages: dateStats.sales_messages, customer_messages: dateStats.customer_messages,
     leadCount: contacts.leadCount, followupCount: contacts.followupCount, perAccount: dateStats.perAccount,
-    messageTimesByAccount, responseMetrics, evidenceByAccount, period, calculatedAt: new Date().toISOString()
+    messageTimesByAccount: buildCurrentMessageTimes(messages, audioRows), responseMetrics, evidenceByAccount, period, calculatedAt: new Date().toISOString()
+  };
+  if (!messages.length && !audioRows.length && !allowEmpty) {
+    return { success: false, error: 'لا توجد رسائل محفوظة لهذه الفترة. تأكد من أن التطبيق يعمل ويلتقط الرسائل.' };
+  }
+
+  // درجة كل سيلز = متوسط درجات شاتاته اللي اتقيّمت (3 شاتات على الأقل عشان الدرجة تتعتمد)
+  const { VIOLATION_TITLES } = require('./sales-playbook');
+  const accounts = await loadAccounts().catch(() => []);
+  const nameById = new Map((accounts || []).map(a => [a.id, a.name]));
+  const byAcc = new Map();
+  for (const c of qcChats) {
+    if (!c.accountId) continue;
+    const a = byAcc.get(c.accountId) || { accountId: c.accountId, accountName: nameById.get(c.accountId) || c.accountName || c.accountId, chats: 0, scores: [], violations: {}, better: {}, unanswered: 0, noNext: 0, wrongPrice: 0 };
+    a.chats++;
+    const qc = c.qc || {};
+    if (c.score !== null && qc.evidenceStatus !== 'insufficient') a.scores.push(c.score);
+    for (const v of qc.violations || []) {
+      a.violations[v.code] = (a.violations[v.code] || 0) + 1;
+      if (v.betterReply && !a.better[v.code]) a.better[v.code] = v.betterReply;
+    }
+    a.unanswered += (qc.unansweredQuestions || []).filter(q => q.status !== 'answered').length;
+    if (qc.evidenceStatus !== 'insufficient' && !(qc.nextStep && qc.nextStep.defined)) a.noNext++;
+    if (qc.priceCorrect === false) a.wrongPrice++;
+    byAcc.set(c.accountId, a);
+  }
+  const scores = [...byAcc.values()].map(a => {
+    const top = Object.entries(a.violations).sort((x, y) => y[1] - x[1])[0];
+    const improvement = top ? `${VIOLATION_TITLES[top[0]] || top[0]} (${top[1]} مرة)${a.better[top[0]] ? ` — الأحسن يقول: ${a.better[top[0]]}` : ''}` : '';
+    const reliable = a.scores.length >= MIN_SCORED_CHATS;
+    return {
+      accountId: a.accountId, accountName: a.accountName,
+      overallScore: reliable ? Math.round(a.scores.reduce((s, x) => s + x, 0) / a.scores.length) : null,
+      evidenceStatus: reliable ? 'sufficient' : 'insufficient',
+      scoredChats: a.scores.length, chats: a.chats, improvement,
+      unanswered: a.unanswered, noNextStep: a.noNext, wrongPrices: a.wrongPrice
+    };
+  }).sort((x, y) => (y.overallScore ?? -1) - (x.overallScore ?? -1));
+
+  const lines = [`# تقرير أداء المبيعات — ${reportDate}`, ''];
+  lines.push(`المحادثات: ${currentStats.chats || 0} · رسايل السيلز: ${currentStats.sales_messages || 0} · رسايل الطلاب: ${currentStats.customer_messages || 0} · ليدات جديدة: ${contacts.leadCount || 0} · فولو أب: ${contacts.followupCount || 0}`, '');
+  if (!scores.length) lines.push('لسه مفيش شاتات متقيّمة في الفترة دي.');
+  for (const sc of scores) {
+    lines.push(`## ${sc.accountName}`);
+    lines.push(`- الدرجة: ${sc.overallScore === null ? `دليل غير كافٍ (${sc.scoredChats} شات متقيّم، محتاج ${MIN_SCORED_CHATS})` : `${sc.overallScore}/100 (متوسط ${sc.scoredChats} شات)`}`);
+    lines.push(`- شاتات فيها سؤال من غير رد: ${sc.unanswered} · من غير خطوة جاية: ${sc.noNextStep} · سعر غلط: ${sc.wrongPrices}`);
+    if (sc.improvement) lines.push(`- أهم حاجة يتحسن فيها: ${sc.improvement}`);
+    lines.push('');
+  }
+  const report = {
+    success: true, period, date: selectedDate, stats: { ...dateStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount },
+    currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
+    report: lines.join('\n'), scores, model: 'chat-evaluations', cached: false,
+    audioEvidence: buildAudioEvidence(audioRows), textAbuse: buildTextAbuseEvidence(validMessages)
   };
 
-  if (isMonth) {
-    return {
-      success: true, period, date: selectedDate, stats: currentStats, currentStats,
-      leadCount: contacts.leadCount, followupCount: contacts.followupCount, report: '',
-      scores: [], monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-      audioEvidence: buildAudioEvidence(audioRows), textAbuse: buildTextAbuseEvidence(validMessages), cached: false
-    };
+  if (['today', 'yesterday'].includes(period)) {
+    const leadCounts = {}, followupCounts = {};
+    for (const contact of contacts.leads) leadCounts[contact.accountId] = (leadCounts[contact.accountId] || 0) + 1;
+    for (const contact of contacts.followups) followupCounts[contact.accountId] = (followupCounts[contact.accountId] || 0) + 1;
+    const conversationCounts = Object.fromEntries(Object.entries(dateStats.perAccount || {}).map(([id, row]) => [id, row.chats]));
+    await db.saveSalesDailyScores(scores.filter(sc => sc.overallScore !== null), { date: selectedDate, leadCounts, followupCounts, conversationCounts });
   }
-
-  if (!cached && messages.length === 0 && audioRows.length === 0 && allowEmpty) {
-    const report = {
-      success: true, period, date: selectedDate, stats: reportStatsForEmpty(dateStats, contacts),
-      currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
-      report: `# تقرير أداء المبيعات — ${reportDate}\n\nلا توجد رسائل أو تسجيلات محفوظة لهذا الحساب خلال هذه الفترة؛ لذلك لا تتوفر أدلة لتقييم الأداء.`,
-      scores: [], monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-      audioEvidence: [], textAbuse: buildTextAbuseEvidence(validMessages), processedManifest: manifest, cached: false, noActivity: true
-    };
-    if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
-    return report;
-  }
-
-  if (cached && !hasNewInputs) {
-    const gated = applyEvidenceGate(cached.report, cached.scores, evidenceByAccount);
-    return {
-      ...cached, report: gated.report, scores: gated.scores, date: selectedDate, period,
-      currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
-      monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-      audioEvidence: buildAudioEvidence(audioRows), textAbuse: buildTextAbuseEvidence(validMessages), cached: true, noNewMessages: true
-    };
-  }
-
-  const fullText = cached ? null : await db.formatMessagesForGemini(accountId || null, selectedDate, period, validMessages, validMessages);
-  const deltaText = cached
-    ? await db.formatMessagesForGemini(accountId || null, selectedDate, period, newMessages, validMessages)
-    : fullText;
-  const textActivity = cached ? (dateStats.perAccount || {}) : (fullText.stats.perAccount || {});
-  const reportStats = {
-    ...dateStats, textActivityByAccount: textActivity,
-    messageTimesByAccount, responseMetrics, evidenceByAccount,
-    leadCount: contacts.leadCount, followupCount: contacts.followupCount, period
-  };
-  const audioSummary = buildAudioSummary(newAudioRows);
-
-  let report;
-  if (cached) {
-    const delta = await gemini.analyzeDailyChatsDelta(
-      deltaText.text || 'لا توجد رسائل نصية جديدة؛ يوجد تحديث صوتي موضح أدناه.',
-      { ...reportStats, deltaChats: deltaText.stats.chats || newAudioRows.length },
-      reportDate, audioSummary, cached.scores || [], accountId || null, period
-    );
-    if (!delta.success) {
-      // لو تعذر تحليل الجديد نعرض التقرير المحفوظ بدل رسالة خطأ؛ الرسائل الجديدة تُحلل في المحاولة التالية.
-      const gated = applyEvidenceGate(cached.report, cached.scores, evidenceByAccount);
-      return {
-        ...cached, report: gated.report, scores: gated.scores, date: selectedDate, period,
-        currentStats, leadCount: contacts.leadCount, followupCount: contacts.followupCount,
-        monthlyScores: await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null),
-        audioEvidence: buildAudioEvidence(audioRows), textAbuse: buildTextAbuseEvidence(validMessages), cached: true, pendingUpdateError: delta.error
-      };
-    }
-    const deltaAppendix = hasUsefulReportAppendix(delta.appendix)
-      ? `\n\n---\n\n### ملحق تحديث — رسائل جديدة منذ آخر استخراج\n\n${delta.appendix.trim()}`
-      : '';
-    report = {
-      ...cached, success: true, stats: reportStats,
-      report: `${cached.report}${deltaAppendix}`,
-      scores: delta.scores.length ? delta.scores : cached.scores, model: delta.model,
-      incrementalUpdate: true, analyzedNewMessages: newMessages.length, analyzedNewAudio: newAudioRows.length
-    };
-  } else {
-    report = await gemini.analyzeDailyChats(
-      fullText.text || 'لا توجد رسائل نصية في هذه الفترة؛ توجد تسجيلات صوتية موضحة أدناه.',
-      reportStats, reportDate, buildAudioSummary(validAudioRows), accountId || null, period
-    );
-  }
-
-  if (report.success) {
-    report.report = removeDuplicateActivitySection(report.report);
-    const gated = applyEvidenceGate(report.report, report.scores, evidenceByAccount);
-    report.report = gated.report;
-    report.scores = gated.scores;
-    report.period = period;
-    report.date = selectedDate;
-    report.leadCount = contacts.leadCount;
-    report.followupCount = contacts.followupCount;
-    report.currentStats = currentStats;
-    report.processedManifest = manifest;
-
-    if (!['last48h', 'last7days'].includes(period) && Array.isArray(report.scores) && report.scores.length) {
-      const leadCounts = {}, followupCounts = {};
-      for (const contact of contacts.leads) leadCounts[contact.accountId] = (leadCounts[contact.accountId] || 0) + 1;
-      for (const contact of contacts.followups) followupCounts[contact.accountId] = (followupCounts[contact.accountId] || 0) + 1;
-      const conversationCounts = Object.fromEntries(Object.entries(dateStats.perAccount || {}).map(([id, row]) => [id, row.chats]));
-      const reliableScores = report.scores.filter(score => score.evidenceStatus !== 'insufficient');
-      await db.saveSalesDailyScores(reliableScores, { date: selectedDate, leadCounts, followupCounts, conversationCounts });
-    }
-    report.monthlyScores = await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null);
-    if (['last48h', 'last7days'].includes(period)) {
-      const timestamps = [...messages.map(row => row.timestamp), ...audioRows.map(row => row.timestamp)].map(value => new Date(value).getTime()).filter(Number.isFinite);
-      if (timestamps.length) report.cacheValidUntil = getCairoDateRange(selectedDate)[1];
-    }
-    if (cacheableDate) await db.storeDailyReportCache(accountId || null, selectedDate, sourceVersion, report, period);
-  }
-  if (report.success) {
-    report.audioEvidence = buildAudioEvidence(audioRows);
-    report.textAbuse = buildTextAbuseEvidence(validMessages);
-  }
+  report.monthlyScores = await db.getMonthlySalesScores(selectedDate.slice(0, 7), accountId || null);
   return report;
 }
 
@@ -1032,7 +887,7 @@ async function getChatsList({ accountId = null, search = '', limit = 100, offset
   }));
 }
 
-async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTimestamp = null, beforeId = null, allowedAccountIds = null } = {}) {
+async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTimestamp = null, beforeId = null, allowedAccountIds = null, all = false } = {}) {
   await initialize();
   const empty = [];
   empty.hasMore = false;
@@ -1069,21 +924,22 @@ async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTim
     ? Prisma.sql``
     : Prisma.sql`AND timestamp >= NOW() - ${Prisma.raw(`INTERVAL '${Number(DATA_RETENTION_DAYS)} days'`)}`;
 
-  const fetchLimit = Math.min(Math.max(Number(limit) || 30, 1), 1000);
+  // all: الشات كله مرة واحدة (من غير صفحات، عشان مفيش رسالة تقع بين صفحتين)
+  const fetchLimit = all ? 100000 : Math.min(Math.max(Number(limit) || 30, 1), 1000);
   const queryLimit = fetchLimit + 1;
 
   // الاستعلام الصحيح: subquery مباشرة بدلاً من CTE لتجنب غموض ORDER BY داخل UNION ALL في PostgreSQL
   const res = await prisma.$queryRaw(Prisma.sql`
     SELECT * FROM (
       SELECT
-        id, account_id, account_name, customer_name, customer_phone, chat_id,
+        id, account_id, account_name, customer_name, customer_phone, chat_id, message_id,
         sender, text, NULL::text AS transcript, NULL::text AS tone_analysis, NULL::int AS duration_sec,
         'text' AS type, timestamp, display_time
       FROM messages
       WHERE chat_id = ${chatId} ${accFilter} ${retentionFilter} ${beforeFilter}
       UNION ALL
       SELECT
-        id, account_id, account_name, customer_name, customer_phone, chat_id,
+        id, account_id, account_name, customer_name, customer_phone, chat_id, message_id,
         sender, NULL::text AS text, transcript, tone_analysis, duration_sec,
         'audio' AS type, timestamp, display_time
       FROM audio_messages
@@ -1102,6 +958,7 @@ async function getChatMessages({ chatId, accountId = null, limit = 30, beforeTim
 
   const messages = finalRows.map(row => ({
     id: String(row.id),
+    messageId: row.message_id || '',
     type: row.type,
     sender: row.sender,
     text: row.text || '',
@@ -1181,17 +1038,37 @@ async function findChatsByPhone({ query = '', allowedAccountIds = null } = {}) {
 async function getFullChat({ chatId, accountId = null, allowedAccountIds = null } = {}) {
   await initialize();
   if (!chatId) return { success: false, error: 'chatId مطلوب' };
-  const messages = [];
-  let before = null, beforeId = null;
-  for (let page = 0; page < 10; page++) {
-    const batch = await getChatMessages({ chatId, accountId, limit: 1000, beforeTimestamp: before, beforeId, allowedAccountIds });
-    messages.unshift(...batch);
-    if (!batch.hasMore || !batch.length) break;
-    before = batch[0].timestamp; beforeId = batch[0].id;
+  const main = await getChatMessages({ chatId, accountId, all: true, allowedAccountIds });
+  if (!main.length) return { success: false, error: 'مفيش رسايل للشات ده أو مش مسموح لك تشوفه' };
+  // نفس الطالب ممكن يبقى ليه شاتين: واحد برقمه (@c.us) وواحد بالـ ID الجديد بتاع واتساب (@lid). بنجمعهم.
+  const ownerAccount = accountId || main[main.length - 1].accountId;
+  const related = await findRelatedChatIds(chatId, ownerAccount, main);
+  const messages = [...main];
+  for (const other of related) {
+    messages.push(...await getChatMessages({ chatId: other, accountId: ownerAccount, all: true, allowedAccountIds }));
   }
-  if (!messages.length) return { success: false, error: 'مفيش رسايل للشات ده أو مش مسموح لك تشوفه' };
-  const profile = await db.getCustomerProfile(chatId);
+  if (related.length) {
+    const seen = new Set();
+    const merged = messages.filter(m => {
+      const key = `${m.type}|${m.accountId}|${m.messageId || m.id}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp) || Number(a.id) - Number(b.id));
+    messages.length = 0;
+    messages.push(...merged);
+  }
+  const profile = await db.getCustomerProfile(chatId, accountId || messages[messages.length - 1].accountId);
   const qc = profile && profile.qc_payload ? profile.qc_payload : null;
+  // الرسايل اللي اتمسحت أو اتعدلت (النص الأصلي هو اللي في الشات)
+  const changes = (await Promise.all([chatId, ...related].map(id => db.getMessageChanges({ chatId: id, accountIds: allowedAccountIds }).catch(() => [])))).flat();
+  const syncStatus = ownerAccount ? await db.getChatSyncStatus({ accountId: ownerAccount, chatId }).catch(() => null) : null;
+  const changesByMsg = new Map();
+  for (const ch of changes) {
+    const key = `${ch.account_id}|${ch.message_id}`;
+    if (!changesByMsg.has(key)) changesByMsg.set(key, []);
+    changesByMsg.get(key).push({ kind: ch.kind, newText: ch.new_text || '', at: formatCairoDateTime(new Date(ch.changed_at)) });
+  }
   const day = ts => cairoParts(new Date(ts).getTime()).date;
   return {
     success: true,
@@ -1207,10 +1084,42 @@ async function getFullChat({ chatId, accountId = null, allowedAccountIds = null 
         voices: messages.filter(m => m.type === 'audio').length,
         untranscribed: messages.filter(m => m.type === 'audio' && !m.transcript).length
       },
-      qc: qc ? { ...qc, score: profile.qc_score ?? qc.overallScore ?? null, evaluatedAt: profile.qc_evaluated_at ? formatCairoDateTime(new Date(profile.qc_evaluated_at)) : '' } : null
+      qc: qc ? {
+        ...qc, score: profile.qc_score ?? qc.overallScore ?? null,
+        evaluatedAt: profile.qc_evaluated_at ? formatCairoDateTime(new Date(profile.qc_evaluated_at)) : '',
+        accountId: profile.account_id || null,
+        disputed: Boolean(profile.disputed_at), disputeNote: profile.dispute_note || '', disputedBy: profile.disputed_by || ''
+      } : null,
+      changes: { deleted: changes.filter(c => c.kind === 'deleted').length, edited: changes.filter(c => c.kind === 'edited').length },
+      relatedChatIds: related,
+      sync: syncStatus ? { status: syncStatus.status, result: syncStatus.result || null, doneAt: syncStatus.done_at ? formatCairoDateTime(new Date(syncStatus.done_at)) : '' } : null
     },
-    messages: messages.map(m => ({ ...m, date: day(m.timestamp) }))
+    messages: messages.map(m => ({ ...m, date: day(m.timestamp), changes: changesByMsg.get(`${m.accountId}|${m.messageId}`) || [] }))
   };
+}
+
+async function findRelatedChatIds(chatId, accountId, messages) {
+  if (!accountId) return [];
+  const digits = new Set();
+  const own = /^(\d{7,15})@c\.us$/.exec(chatId || '');
+  if (own) digits.add(own[1]);
+  for (const m of messages) {
+    const d = String(m.customerPhone || '').replace(/\D/g, '');
+    if (d.length >= 7 && !String(chatId).startsWith(d + '@lid')) digits.add(d);
+  }
+  if (!digits.size) return [];
+  const list = [...digits];
+  const rows = await db.getPrisma().$queryRaw(Prisma.sql`
+    SELECT DISTINCT chat_id FROM (
+      SELECT chat_id, customer_phone FROM messages WHERE account_id = ${accountId}
+      UNION ALL SELECT chat_id, customer_phone FROM audio_messages WHERE account_id = ${accountId}
+    ) x
+    WHERE chat_id <> ${chatId} AND chat_id NOT LIKE '%@g.us'
+      AND (regexp_replace(COALESCE(customer_phone, ''), '[^0-9]', '', 'g') IN (${Prisma.join(list)})
+           OR chat_id IN (${Prisma.join(list.map(d => d + '@c.us'))}))
+    LIMIT 5
+  `);
+  return rows.map(r => r.chat_id);
 }
 
 async function getLatestMessageIds() {
@@ -1423,7 +1332,13 @@ async function generateOrUpdateCustomerBrief({ chatId, accountId = null, force =
   if (!chatId) throw new Error('معرف المحادثة (chatId) مطلوب');
   if (db.isNonCustomerChatId(chatId)) return { success: false, skipped: true, error: 'شاتات الجروبات مش بتتقيّم' };
 
-  const existingProfile = await db.getCustomerProfile(chatId);
+  // التقييم بيبقى لكل سيلز لوحده: لو السيلز مش محدد، ناخد آخر سيلز رد في الشات
+  if (!accountId) {
+    const recent = await getChatMessages({ chatId, limit: 50, allowedAccountIds });
+    const lastSales = [...recent].reverse().find(m => m.sender === 'sales');
+    accountId = lastSales?.accountId || recent[recent.length - 1]?.accountId || null;
+  }
+  const existingProfile = await db.getCustomerProfile(chatId, accountId);
 
   // سجل الشات كله مع الطالب (من أول رسالة) بحد أقصى QC_MAX_MESSAGES رسالة للتحكم في التكلفة.
   const messages = await getChatMessages({ chatId, accountId, limit: Number(process.env.QC_MAX_MESSAGES) || 400, allowedAccountIds });
@@ -1449,24 +1364,53 @@ async function generateOrUpdateCustomerBrief({ chatId, accountId = null, force =
   const customerName = db.realCustomerName(existingProfile?.customer_name, chatId) || realName;
   const customerPhone = existingProfile?.customer_phone || messages.find(m => m.customerPhone)?.customerPhone || '';
   const salesMessage = [...messages].reverse().find(m => m.sender === 'sales');
-  const accountName = salesMessage?.accountName || existingProfile?.last_account_name || '';
-  const ownerAccountId = salesMessage?.accountId || messages[messages.length - 1]?.accountId || accountId || null;
+  const accountName = salesMessage?.accountName || messages[messages.length - 1]?.accountName || existingProfile?.last_account_name || '';
+  const ownerAccountId = accountId || salesMessage?.accountId || messages[messages.length - 1]?.accountId || null;
 
   const aiResult = await gemini.generateCustomerBrief({
-    customerName, customerPhone, messages, existingBrief: existingProfile?.brief || '', accountId: ownerAccountId
+    customerName, customerPhone, messages, existingBrief: existingProfile?.brief || '', accountId: ownerAccountId,
+    managerNote: existingProfile?.disputed_at ? (existingProfile.dispute_note || 'المدير شايف إن التقييم ده مش مظبوط؛ راجعه بدقة.') : ''
   });
   if (!aiResult.success) throw Object.assign(new Error(aiResult.error || 'واتسي معرفش يقيّم الشات ده. جرّب تاني.'), { stopBatch: aiResult.stopBatch });
   verifyDealEvidence(aiResult.qc, messages);
   verifyConductQuotes(aiResult.qc, messages);
+  verifyViolationQuotes(aiResult.qc, messages);
 
   await db.saveCustomerProfile({
     chatId, customerPhone, customerName,
     firstAccountName: existingProfile?.first_account_name || accountName,
     lastAccountName: accountName, brief: aiResult.brief, status: 'active'
   });
-  await db.saveChatQc({ chatId, accountId: ownerAccountId, qc: aiResult.qc, qcSourceAt: new Date(lastAt).toISOString() });
+  await db.saveChatQc({ chatId, accountId: ownerAccountId, accountName, qc: aiResult.qc, qcSourceAt: new Date(lastAt).toISOString() });
+  await raiseQcAlerts({ chatId, accountId: ownerAccountId, accountName, customerName, qc: aiResult.qc, lastAt }).catch(err => console.warn('[Alerts]', err.message));
 
-  return { success: true, profile: await db.getCustomerProfile(chatId), qc: aiResult.qc, model: aiResult.model };
+  return { success: true, profile: await db.getCustomerProfile(chatId, ownerAccountId), qc: aiResult.qc, model: aiResult.model };
+}
+
+// تنبيه فوري للمدير من تقييم شات جديد: سعر غلط، أو فلوس/صفقة من تحت لتحت. بس للشاتات اللي اتكلمت آخر 24 ساعة،
+// وكل اقتباس بيتبعت مرة واحدة حتى لو الشات اتقيّم تاني.
+async function raiseQcAlerts({ chatId, accountId, accountName, customerName, qc, lastAt }) {
+  if (!qc || !accountId || Date.now() - lastAt > 24 * 3600000) return;
+  const student = customerName || 'طالب';
+  const rep = accountName || 'السيلز';
+  for (const v of qc.violations || []) {
+    if (v.code !== 'V16' || v.quoteFrom === 'customer') continue;
+    await db.createManagerAlert({
+      kind: 'wrong_price', accountId, accountName: rep, chatId,
+      dedupeKey: `wrong_price:${accountId}:${chatId}:${String(v.quote || '').slice(0, 120)}`,
+      title: `💸 ${rep} قال سعر أو باقة غلط لـ ${student}`,
+      detail: `«${String(v.quote || '').slice(0, 300)}»${v.betterReply ? ` — الصح: ${String(v.betterReply).slice(0, 300)}` : ''}`
+    });
+  }
+  for (const f of (qc.conduct && qc.conduct.flags) || []) {
+    if (f.type !== 'side_deal' || f.quoteFrom === 'customer') continue;
+    await db.createManagerAlert({
+      kind: 'side_deal', accountId, accountName: rep, chatId,
+      dedupeKey: `side_deal:${accountId}:${chatId}:${String(f.quote || '').slice(0, 120)}`,
+      title: `🚨 ${rep}: فلوس أو اتفاق برة الشركة مع ${student}`,
+      detail: `«${String(f.quote || '').slice(0, 300)}»${f.explanation ? ` — ${String(f.explanation).slice(0, 300)}` : ''}`
+    });
+  }
 }
 
 // دليل حالة الصفقة لازم يكون كلام الطالب/ولي الأمر فعلًا: بندور على الاقتباس في الشات،
@@ -1502,6 +1446,30 @@ function verifyConductQuotes(qc, messages) {
   });
 }
 
+// المخالفات كمان: الاقتباس لازم يكون موجود فعلًا في الشات، وإلا المخالفة بتتشال (الموديل ممكن يألف).
+// الدرجة نفسها بتتحسب من المحاور، فشيل مخالفة مؤلفة مش بيبوظ الدرجة.
+function verifyViolationQuotes(qc, messages) {
+  if (!qc || !Array.isArray(qc.violations)) return;
+  const norm = value => String(value || '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const corpus = messages.map(m => ({ sender: m.sender, text: norm(m.type === 'audio' ? m.transcript : m.text) }));
+  const removed = [];
+  qc.violations = qc.violations.filter(v => {
+    const words = norm(v.quote).split(' ').filter(Boolean);
+    if (words.length < 2) { removed.push(v.code); return false; }
+    // أول 5 كلمات، أو آخر 5 لو الموديل قص البداية (الفويسات تفريغها بيختلف شوية)
+    const heads = [words.slice(0, 5).join(' '), words.slice(-5).join(' ')];
+    const hit = corpus.find(m => heads.some(h => h.length >= 4 && m.text.includes(h)));
+    if (!hit) { removed.push(v.code); return false; }
+    v.quoteFrom = hit.sender === 'sales' ? 'sales' : 'customer';
+    return true;
+  });
+  if (removed.length) {
+    qc.unverifiedViolations = removed;
+    console.warn(`[ChatQC] شيلنا ${removed.length} مخالفة اقتباسها مش موجود في الشات: ${removed.join(', ')}`);
+  }
+}
+
 let qcRunInProgress = null;
 /**
  * تقييم QC تلقائي لكل الشاتات التي تغيّرت. خفيف على السيرفر:
@@ -1523,7 +1491,7 @@ async function runChatQcSweep({ sinceHours = 24, idleMinutes = Number(process.en
     let updated = 0, skipped = 0, errors = 0;
     for (const chat of ready) {
       try {
-        const result = await generateOrUpdateCustomerBrief({ chatId: chat.chat_id });
+        const result = await generateOrUpdateCustomerBrief({ chatId: chat.chat_id, accountId: chat.account_id });
         if (result.skipped) skipped++; else updated++;
       } catch (err) {
         errors++;
@@ -1732,6 +1700,12 @@ function shiftFor(schedule) {
     workDayNames: workDays.map(d => WEEKDAY_NAMES[d]), offDayNames: offDays.map(d => WEEKDAY_NAMES[d])
   };
 }
+/** السيلز جوه شيفته دلوقتي؟ للتنبيهات، وبيحسب الشيفت اللي بيعدي نص الليل. */
+function isInShift(schedule, ts = Date.now()) {
+  const shift = shiftFor(schedule);
+  const p = shiftParts(ts, shift);
+  return shift.workDays.includes(p.weekday) && p.minutes >= shift.start && p.minutes < shift.end;
+}
 // اليوم والدقيقة على حسب شيفت السيلز. لغير شيفت الليل = تقويم مصر العادي.
 function shiftParts(ts, shift) {
   const p = cairoParts(ts);
@@ -1849,6 +1823,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   const accountsList = await loadAccounts().catch(() => []);
   const accountNameById = new Map((accountsList || []).map(a => [a.id, a.name]));
   const firstActivity = await db.getAccountsFirstActivity().catch(() => new Map());
+  const uptime = await db.getAccountUptime(startIso, endIso).catch(() => ({ buckets: new Map(), firstAt: new Map(), bucketMs: 300000 }));
 
   const shifts = new Map();
   const shiftOf = id => {
@@ -2122,7 +2097,18 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
       const isLate = lateMin > ATTENDANCE_GRACE_MIN;
       const isEarlyLeave = earlyLeaveMin > ATTENDANCE_GRACE_MIN;
       const daySales = d.first !== null;
-      const absent = isWorkDay && !daySales && (shiftOver || (isToday && shiftStarted && nowMs - shiftStartMs > 2 * 3600000));
+      // البرنامج كان شغال وواتساب متصل قد إيه جوه الشيفت (بيتسجل كل 5 دقايق)
+      const upSet = uptime.buckets.get(rep.accountId);
+      const upFirst = uptime.firstAt.get(rep.accountId);
+      const uptimeKnown = Boolean(upFirst && upFirst <= shiftStartMs);
+      let connectedShiftMin = 0;
+      if (upSet) for (const b of upSet) connectedShiftMin += Math.max(0, Math.min(b + uptime.bucketMs, shiftEndMs, nowMs) - Math.max(b, shiftStartMs)) / 60000;
+      connectedShiftMin = Math.round(connectedShiftMin);
+      const shiftSoFarMin = Math.max(0, Math.round((Math.min(shiftEndMs, nowMs) - shiftStartMs) / 60000));
+      const noSalesDue = isWorkDay && !daySales && (shiftOver || (isToday && shiftStarted && nowMs - shiftStartMs > 2 * 3600000));
+      // غياب بخصم بس لو متأكدين: طلاب بعتوا ومردّش (يعني البرنامج كان بيلقط)، أو البرنامج كان متصل نص الشيفت على الأقل
+      const absent = noSalesDue && (d.customerMsgs > 0 || (uptimeKnown && connectedShiftMin >= shiftSoFarMin / 2));
+      const offline = noSalesDue && !absent;
 
       // الوسوم: بونص / أوفر تايم / خصم
       const tags = [];
@@ -2133,6 +2119,10 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
         else if (!nightMin) tags.push({ kind: 'off', cls: 'dim', text: `إجازة (${WEEKDAY_NAMES[weekday]})` });
       } else if (absent) {
         tags.push({ kind: 'absent', cls: 'bad', text: d.customerMsgs ? 'مردّش على أي طالب طول اليوم · خصم' : 'مفيش أي نشاط (غياب أو البرنامج كان مقفول) · خصم' });
+      } else if (offline) {
+        tags.push({ kind: 'offline', cls: 'warn', text: uptimeKnown
+          ? `مفيش رسايل، والبرنامج كان مقفول أو واتساب فاصل (اتصل ${durationLabel(connectedShiftMin)} بس من الشيفت) · مش محسوب غياب، راجع معاه`
+          : 'مفيش رسايل ومش متسجل لو البرنامج كان شغال اليوم ده · مش محسوب غياب، راجع معاه' });
       } else if (!daySales) {
         tags.push({ kind: 'pending', cls: 'dim', text: shiftStarted ? 'لسه مبعتش ولا رسالة' : 'الشيفت لسه مبدأش' });
       } else {
@@ -2159,7 +2149,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
         first: d.first, last: d.last, firstLabel: minutesToLabel(d.first), lastLabel: minutesToLabel(d.last),
         shiftFirst, shiftLast, shiftFirstLabel: minutesToLabel(shiftFirst), shiftLastLabel: minutesToLabel(shiftLast), shiftMsgs: shiftTs.length,
         earlyStartMin, overtimeMin, outsideSessions, outsideWorkMin: earlyStartMin + eveningMin + nightMin, outsideMsgs: morningWork.msgs + eveningWork.msgs + nightWork.msgs,
-        shiftWorkMin: shiftWork.minutes, shiftSessions: shiftWork.sessions.length, shiftTimeline, shiftSplit, lateMin: isLate ? lateMin : 0, earlyLeaveMin: isEarlyLeave ? earlyLeaveMin : 0, slackMin,
+        shiftWorkMin: shiftWork.minutes, shiftSessions: shiftWork.sessions.length, shiftTimeline, shiftSplit, offline, uptimeKnown, connectedShiftMin: uptimeKnown ? connectedShiftMin : null, lateMin: isLate ? lateMin : 0, earlyLeaveMin: isEarlyLeave ? earlyLeaveMin : 0, slackMin,
         tags, status: tags[0]?.text || '', statusCls: tags.find(t => t.cls === 'bad')?.cls || tags[0]?.cls || 'dim',
         hours, activeRanges: activeRanges.map(r => ({ from: hourLabel(r.from), to: hourLabel(r.to), hours: r.to - r.from })), activeHours: pastHours.filter(h => h.cls === 'active').length, neglectHours: pastHours.filter(h => h.cls === 'neglect').length, shiftHours: pastHours.length,
         gaps: gaps.sort((a, b) => b.minutes - a.minutes).slice(0, 5).map(g => ({ from: minutesToLabel(cairoParts(g.from).minutes), to: minutesToLabel(cairoParts(g.to).minutes), minutes: g.minutes })),
@@ -2194,10 +2184,10 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     out.push({
       accountId: rep.accountId, accountName: rep.accountName,
       trackedFrom,
-      schedule: { startLabel: shift.startLabel, endLabel: shift.endLabel, startMin: shift.start, endMin: shift.end, workDays: shift.workDayNames, offDays: shift.offDayNames, custom: shift.custom },
+      schedule: { startLabel: shift.startLabel, endLabel: shift.endLabel, startShort: shift.startShort, endShort: shift.endShort, startMin: shift.start, endMin: shift.end, workDays: shift.workDayNames, offDays: shift.offDayNames, custom: shift.custom },
       totals: {
         workDays: workRows.length, daysWorked: worked.length,
-        absentDays: workRows.filter(d => d.absent).length,
+        absentDays: workRows.filter(d => d.absent).length, offlineDays: workRows.filter(d => d.offline).length,
         bonusDays: countOf('bonus'), bonusMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'bonus')), 'earlyStartMin'),
         overtimeDays: countOf('overtime'), overtimeMin: sumOf(dayRows.filter(d => d.tags.some(t => t.kind === 'overtime')), 'overtimeMin'),
         outsideWorkMin: sumOf(dayRows, 'outsideWorkMin'), outsideMsgs: sumOf(dayRows, 'outsideMsgs'), shiftWorkMin: sumOf(dayRows, 'shiftWorkMin'), shiftSplit: ['workMin', 'slackMin', 'quietMin', 'beforeMin', 'afterMin', 'totalMin'].reduce((o, k) => { o[k] = dayRows.filter(r => (r.shiftTimeline || []).some(x => x.type === 'work')).reduce((sum, r) => sum + ((r.shiftSplit && r.shiftSplit[k]) || 0), 0); return o; }, {}),
@@ -2249,7 +2239,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   out.sort((a, b) => (b.totals.salesMsgs - a.totals.salesMsgs));
   return {
     success: true, period, periodLabel: PERIOD_LABELS[period], singleRep: Boolean(accountId),
-    policy: { graceMin: ATTENDANCE_GRACE_MIN, idleGapMin: IDLE_GAP_MIN, extraMin: EXTRA_MIN, sessionGapMin: SESSION_GAP_MIN },
+    policy: { start: minutesToLabel(hhmmToMinutes(DEFAULT_SCHEDULE.start)), end: minutesToLabel(hhmmToMinutes(DEFAULT_SCHEDULE.end)), offDay: 'الجمعة', graceMin: ATTENDANCE_GRACE_MIN, idleGapMin: IDLE_GAP_MIN, extraMin: EXTRA_MIN, sessionGapMin: SESSION_GAP_MIN },
     from: startIso, to: endIso, fromLabel: formatCairoDateTime(new Date(startMs)), toLabel: formatCairoDateTime(new Date(endMs)),
     generatedAt: formatCairoDateTime(new Date()), days, reps: out
   };
@@ -2298,5 +2288,8 @@ module.exports = {
   startQcBackfill,
   getQcBackfillState,
   getModelStatus: () => gemini.getModelStatus(),
-  DATA_RETENTION_DAYS
+  DATA_RETENTION_DAYS,
+  isInShift,
+  // للاختبارات بس
+  __test: { verifyViolationQuotes, verifyConductQuotes, verifyDealEvidence, shiftFor, workSessions, minutesToLabel, durationLabel }
 };

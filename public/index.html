@@ -7,14 +7,15 @@
   <link rel="icon" type="image/png" href="whatsi.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
+  <script>try { if (localStorage.getItem('whatsi_theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch (_) {}</script>
   <style>
     /* Global Page Styling */
     body {
-      background: #0c1317;
-      color: #e9edef;
-      font-family: 'Cairo', sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-main);
       margin: 0;
       padding: 0;
       height: 100vh;
@@ -25,8 +26,8 @@
 
     /* Top Global Header */
     .top-app-header {
-      background: #111b21;
-      border-bottom: 1px solid #202c33;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
       padding: 10px 24px;
       display: flex;
       justify-content: space-between;
@@ -51,7 +52,7 @@
     .app-brand-title {
       font-size: 1.15rem;
       font-weight: 800;
-      color: #fff;
+      color: var(--text);
       margin: 0;
       display: flex;
       align-items: center;
@@ -63,9 +64,9 @@
       font-weight: 700;
       padding: 4px 14px;
       border-radius: 20px;
-      background: rgba(0, 168, 132, 0.12);
-      color: #00d26a;
-      border: 1px solid rgba(0, 168, 132, 0.3);
+      background: color-mix(in srgb, var(--primary) 12%, transparent);
+      color: var(--good);
+      border: 1px solid color-mix(in srgb, var(--primary) 30%, transparent);
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -76,19 +77,19 @@
       align-items: center;
       gap: 6px;
       font-size: 0.78rem;
-      color: #00d26a;
-      background: rgba(0, 210, 106, 0.1);
+      color: var(--good);
+      background: color-mix(in srgb, var(--good) 10%, transparent);
       padding: 5px 12px;
       border-radius: 20px;
-      border: 1px solid rgba(0, 210, 106, 0.25);
+      border: 1px solid color-mix(in srgb, var(--good) 25%, transparent);
     }
 
     .live-pulse-dot {
       width: 7px;
       height: 7px;
-      background: #00d26a;
+      background: var(--good);
       border-radius: 50%;
-      box-shadow: 0 0 8px #00d26a;
+      box-shadow: 0 0 8px var(--good);
       animation: pulse 1.5s infinite;
     }
 
@@ -129,8 +130,8 @@
     }
 
     .web-kpi-card {
-      background: #111b21;
-      border: 1px solid #222d34;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 12px;
       padding: 16px;
       display: flex;
@@ -140,29 +141,29 @@
     }
 
     .web-kpi-card:hover {
-      border-color: rgba(0, 168, 132, 0.5);
+      border-color: color-mix(in srgb, var(--primary) 50%, transparent);
       transform: translateY(-2px);
     }
 
     .web-kpi-value {
       font-size: 1.8rem;
       font-weight: 800;
-      color: #fff;
+      color: var(--text);
       line-height: 1;
     }
 
     .web-kpi-label {
       font-size: 0.82rem;
-      color: #8696a0;
+      color: var(--text-2);
       display: flex;
       align-items: center;
       gap: 6px;
     }
 
-    .web-kpi-card.sales .web-kpi-value { color: #53bdeb; }
-    .web-kpi-card.customer .web-kpi-value { color: #00d26a; }
-    .web-kpi-card.leads .web-kpi-value { color: #ffb020; }
-    .web-kpi-card.followup .web-kpi-value { color: #b388ff; }
+    .web-kpi-card.sales .web-kpi-value { color: var(--info); }
+    .web-kpi-card.customer .web-kpi-value { color: var(--good); }
+    .web-kpi-card.leads .web-kpi-value { color: var(--warn); }
+    .web-kpi-card.followup .web-kpi-value { color: var(--info); }
 
     .report-view {
       position: static;
@@ -188,8 +189,8 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      background: #182229;
-      border: 1px solid #2a3942;
+      background: var(--surface);
+      border: 1px solid var(--border);
       padding: 4px 10px 4px 6px;
       border-radius: 30px;
       transition: all 0.2s ease;
@@ -199,14 +200,14 @@
       width: 32px;
       height: 32px;
       border-radius: 50%;
-      background: linear-gradient(135deg, #00a884, #005c4b);
-      color: #fff;
+      background: var(--primary-soft);
+      color: var(--on-accent);
       display: flex;
       align-items: center;
       justify-content: center;
       font-weight: 800;
       font-size: 0.9rem;
-      box-shadow: 0 2px 6px rgba(0, 168, 132, 0.35);
+      box-shadow: 0 2px 6px color-mix(in srgb, var(--primary) 35%, transparent);
       flex-shrink: 0;
     }
 
@@ -219,7 +220,7 @@
     .user-display-name {
       font-size: 0.82rem;
       font-weight: 700;
-      color: #e9edef;
+      color: var(--text);
       max-width: 110px;
       white-space: nowrap;
       overflow: hidden;
@@ -237,21 +238,21 @@
     }
 
     .role-badge-board {
-      background: rgba(0, 210, 106, 0.15);
-      color: #00d26a;
-      border: 1px solid rgba(0, 210, 106, 0.35);
+      background: color-mix(in srgb, var(--good) 15%, transparent);
+      color: var(--good);
+      border: 1px solid color-mix(in srgb, var(--good) 35%, transparent);
     }
 
     .role-badge-sales {
-      background: rgba(83, 189, 235, 0.15);
-      color: #53bdeb;
-      border: 1px solid rgba(83, 189, 235, 0.35);
+      background: color-mix(in srgb, var(--info) 15%, transparent);
+      color: var(--info);
+      border: 1px solid color-mix(in srgb, var(--info) 35%, transparent);
     }
 
     .header-action-btn {
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      color: #d1d7db;
+      background: color-mix(in srgb, var(--ink) 5%, transparent);
+      border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
+      color: var(--text-2);
       font-family: inherit;
       font-size: 0.78rem;
       font-weight: 700;
@@ -265,25 +266,25 @@
     }
 
     .header-action-btn:hover {
-      background: rgba(255, 255, 255, 0.12);
-      color: #fff;
+      background: color-mix(in srgb, var(--ink) 12%, transparent);
+      color: var(--text);
     }
 
     .header-action-btn.logout-btn:hover {
-      background: rgba(241, 92, 109, 0.18);
-      border-color: rgba(241, 92, 109, 0.4);
-      color: #ff6b6b;
+      background: color-mix(in srgb, var(--bad) 18%, transparent);
+      border-color: color-mix(in srgb, var(--bad) 40%, transparent);
+      color: var(--bad);
     }
 
     .header-action-btn.board-only-btn {
-      background: rgba(0, 168, 132, 0.12);
-      border-color: rgba(0, 168, 132, 0.3);
-      color: #00d26a;
+      background: color-mix(in srgb, var(--primary) 12%, transparent);
+      border-color: color-mix(in srgb, var(--primary) 30%, transparent);
+      color: var(--good);
     }
 
     .header-action-btn.board-only-btn:hover {
-      background: #00a884;
-      color: #111b21;
+      background: var(--primary);
+      color: var(--text);
     }
 
     /* Modal User Styles & Form Controls */
@@ -303,7 +304,7 @@
     .login-backdrop {
       position: absolute;
       inset: 0;
-      background: rgba(11, 20, 26, 0.95);
+      background: color-mix(in srgb, var(--bg) 92%, transparent);
       backdrop-filter: blur(12px);
     }
 
@@ -311,11 +312,11 @@
       position: relative;
       width: 100%;
       max-width: 420px;
-      background: #111b21;
-      border: 1px solid #222d34;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 18px;
       padding: 32px 28px;
-      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
+      box-shadow: 0 16px 48px color-mix(in srgb, var(--shade) 20%, transparent);
       z-index: 10;
       animation: popIn 0.25s cubic-bezier(0.4, 0, 0.2, 1);
     }
@@ -341,12 +342,12 @@
       margin: 0;
       font-size: 1.4rem;
       font-weight: 800;
-      color: #fff;
+      color: var(--text);
     }
 
     .login-tag {
       font-size: 0.78rem;
-      color: #00d26a;
+      color: var(--good);
       display: block;
       margin-top: 4px;
       font-weight: 600;
@@ -354,7 +355,7 @@
 
     .login-desc {
       font-size: 0.85rem;
-      color: #8696a0;
+      color: var(--text-2);
       text-align: center;
       margin-bottom: 22px;
       line-height: 1.5;
@@ -368,7 +369,7 @@
       display: block;
       font-size: 0.82rem;
       font-weight: 700;
-      color: #d1d7db;
+      color: var(--text-2);
       margin-bottom: 6px;
     }
 
@@ -376,28 +377,28 @@
       position: relative;
       display: flex;
       align-items: center;
-      background: #202c33;
-      border: 1px solid #2a3942;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 10px;
       padding: 0 12px;
       transition: border-color 0.2s;
     }
 
     .input-with-icon:focus-within {
-      border-color: #00a884;
+      border-color: var(--primary);
     }
 
     .input-icon {
       font-size: 1rem;
       margin-left: 8px;
-      color: #8696a0;
+      color: var(--text-2);
     }
 
     .input-with-icon input {
       flex: 1;
       background: none;
       border: none;
-      color: #e9edef;
+      color: var(--text);
       font-family: inherit;
       font-size: 0.95rem;
       padding: 10px 0;
@@ -407,7 +408,7 @@
     .password-toggle-btn {
       background: none;
       border: none;
-      color: #8696a0;
+      color: var(--text-2);
       cursor: pointer;
       font-size: 1rem;
       padding: 4px;
@@ -415,13 +416,13 @@
     }
 
     .password-toggle-btn:hover {
-      color: #e9edef;
+      color: var(--text);
     }
 
     .login-btn-primary {
       width: 100%;
-      background: #00a884;
-      color: #111b21;
+      background: var(--primary);
+      color: var(--text);
       font-family: inherit;
       font-size: 0.95rem;
       font-weight: 800;
@@ -438,9 +439,9 @@
     }
 
     .login-btn-primary:hover {
-      background: #00c69d;
+      background: var(--primary);
       transform: translateY(-1px);
-      box-shadow: 0 4px 14px rgba(0, 168, 132, 0.4);
+      box-shadow: 0 4px 14px color-mix(in srgb, var(--primary) 40%, transparent);
     }
 
     .login-btn-primary:disabled {
@@ -450,9 +451,9 @@
     }
 
     .login-error-msg {
-      background: rgba(241, 92, 109, 0.15);
-      border: 1px solid rgba(241, 92, 109, 0.35);
-      color: #ff6b6b;
+      background: color-mix(in srgb, var(--bad) 15%, transparent);
+      border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+      color: var(--bad);
       padding: 9px 12px;
       border-radius: 8px;
       font-size: 0.82rem;
@@ -463,8 +464,8 @@
     .login-spinner {
       width: 18px;
       height: 18px;
-      border: 2.5px solid rgba(17, 27, 33, 0.3);
-      border-top-color: #111b21;
+      border: 2.5px solid color-mix(in srgb, var(--shade) 30%, transparent);
+      border-top-color: var(--border);
       border-radius: 50%;
       animation: spin 0.8s linear infinite;
     }
@@ -489,8 +490,8 @@
     }
 
     .users-table-wrapper {
-      background: #111b21;
-      border: 1px solid #202c33;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 10px;
       overflow: hidden;
     }
@@ -503,28 +504,28 @@
     }
 
     .users-table th {
-      background: #182229;
-      color: #8696a0;
+      background: var(--surface);
+      color: var(--text-2);
       font-weight: 700;
       padding: 12px 14px;
-      border-bottom: 1px solid #202c33;
+      border-bottom: 1px solid var(--border);
     }
 
     .users-table td {
       padding: 12px 14px;
-      border-bottom: 1px solid #1c272d;
-      color: #e9edef;
+      border-bottom: 1px solid var(--border);
+      color: var(--text);
       vertical-align: middle;
     }
 
     .users-table tr:hover td {
-      background: rgba(255, 255, 255, 0.02);
+      background: color-mix(in srgb, var(--ink) 2%, transparent);
     }
 
     .table-btn {
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      color: #d1d7db;
+      background: color-mix(in srgb, var(--ink) 5%, transparent);
+      border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
+      color: var(--text-2);
       font-family: inherit;
       font-size: 0.74rem;
       font-weight: 600;
@@ -536,20 +537,20 @@
     }
 
     .table-btn:hover {
-      background: rgba(255, 255, 255, 0.12);
-      color: #fff;
+      background: color-mix(in srgb, var(--ink) 12%, transparent);
+      color: var(--text);
     }
 
     .table-btn.delete-btn:hover {
-      background: rgba(241, 92, 109, 0.2);
-      border-color: rgba(241, 92, 109, 0.4);
-      color: #ff6b6b;
+      background: color-mix(in srgb, var(--bad) 20%, transparent);
+      border-color: color-mix(in srgb, var(--bad) 40%, transparent);
+      color: var(--bad);
     }
 
     /* Modal Form Controls */
     .config-box-card {
-      background: #182229;
-      border: 1px solid #2a3942;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 10px;
       padding: 14px;
       margin-top: 10px;
@@ -564,14 +565,14 @@
       align-items: center;
       gap: 8px;
       font-size: 0.86rem;
-      color: #e9edef;
+      color: var(--text);
       cursor: pointer;
     }
 
     .specific-accounts-selector {
       margin-top: 12px;
       padding-top: 12px;
-      border-top: 1px solid #222d34;
+      border-top: 1px solid var(--border);
     }
 
     .selector-header {
@@ -584,7 +585,7 @@
     .text-btn {
       background: none;
       border: none;
-      color: #00a884;
+      color: var(--primary);
       font-family: inherit;
       font-size: 0.76rem;
       cursor: pointer;
@@ -605,8 +606,8 @@
     }
 
     .account-check-chip {
-      background: #202c33;
-      border: 1px solid #2a3942;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 8px;
       padding: 6px 10px;
       display: flex;
@@ -618,13 +619,13 @@
     }
 
     .account-check-chip:hover {
-      background: #2a3942;
+      background: var(--surface);
     }
 
     /* Response metrics table styles */
     .report-response-metrics {
-      background: #111b21;
-      border: 1px solid #202c33;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 12px;
       padding: 18px;
       margin-bottom: 20px;
@@ -632,13 +633,13 @@
 
     .report-response-metrics h3 {
       font-size: 1.05rem;
-      color: #00d26a;
+      color: var(--good);
       margin-bottom: 6px;
     }
 
     .response-metrics-note {
       font-size: 0.8rem;
-      color: #8696a0;
+      color: var(--text-2);
       margin-bottom: 14px;
     }
 
@@ -650,22 +651,22 @@
     }
 
     .response-metrics-table th {
-      background: #182229;
-      color: #8696a0;
+      background: var(--surface);
+      color: var(--text-2);
       padding: 10px 12px;
-      border-bottom: 1px solid #202c33;
+      border-bottom: 1px solid var(--border);
     }
 
     .response-metrics-table td {
       padding: 10px 12px;
-      border-bottom: 1px solid #1c272d;
-      color: #e9edef;
+      border-bottom: 1px solid var(--border);
+      color: var(--text);
     }
 
     /* Evidence coverage styles */
     .report-evidence-coverage {
-      background: #111b21;
-      border: 1px solid #202c33;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 12px;
       padding: 18px;
       margin-bottom: 20px;
@@ -673,33 +674,33 @@
 
     .report-evidence-coverage h3 {
       font-size: 1.05rem;
-      color: #53bdeb;
+      color: var(--info);
       margin-top: 0;
       margin-bottom: 6px;
     }
 
     .evidence-coverage-note {
       font-size: 0.8rem;
-      color: #8696a0;
+      color: var(--text-2);
       margin-bottom: 12px;
     }
 
     .evidence-coverage-card {
-      background: #182229;
+      background: var(--surface);
       border-radius: 8px;
       padding: 10px 14px;
       margin-bottom: 8px;
-      border-right: 3px solid #00a884;
+      border-right: 3px solid var(--primary);
     }
 
     .evidence-coverage-card--insufficient {
-      border-right-color: #ffb020;
+      border-right-color: var(--warn);
     }
 
     /* Audio evidence cards */
     .report-audio-evidence {
-      background: #111b21;
-      border: 1px solid #202c33;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 12px;
       padding: 18px;
       margin-top: 20px;
@@ -707,31 +708,31 @@
 
     .report-audio-evidence h3 {
       font-size: 1.05rem;
-      color: #ffb020;
+      color: var(--warn);
       margin-top: 0;
       margin-bottom: 14px;
     }
 
     .audio-evidence-card {
-      background: #182229;
-      border: 1px solid #202c33;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 10px;
       padding: 14px;
       margin-bottom: 12px;
-      border-right: 3px solid #00a884;
+      border-right: 3px solid var(--primary);
     }
 
     .audio-evidence-card--abusive {
-      border-right-color: #f15c6d;
+      border-right-color: var(--bad);
     }
 
     .audio-transcript-raw {
-      background: rgba(0, 0, 0, 0.25);
+      background: var(--surface-2);
       padding: 10px 12px;
       border-radius: 8px;
       font-family: inherit;
       font-size: 0.88rem;
-      color: #e9edef;
+      color: var(--text);
       white-space: pre-wrap;
       margin: 8px 0;
     }
@@ -740,125 +741,107 @@
 <body>
 
   <!-- Top Global Header -->
-  <header class="top-app-header">
-    <div class="app-brand">
-      <img src="whatsi.png" alt="Whatsi Logo" class="app-brand-logo" />
-      <div>
-        <h1 class="app-brand-title">
-          Whatsi Z-ray
-          <span style="font-size: 0.7rem; font-weight: 600; padding: 2px 8px; border-radius: 20px; background: rgba(0,168,132,0.15); color: #00a884; border: 1px solid rgba(0,168,132,0.3);">Enterprise</span>
-        </h1>
-      </div>
-    </div>
-
-    <div class="header-badge-tag">
-      <span>لوحة التقارير</span>
-    </div>
-
-    <!-- Header Actions (Live Status + User Profile) -->
-    <div class="header-right-actions">
-      <div class="live-status-pill">
-        <span class="live-pulse-dot"></span>
-        <span id="sse-status-label">مزامنة لحظية نشطة</span>
-      </div>
-
-      <!-- User Profile & Role Info -->
-      <div class="user-header-pill" id="user-header-pill" style="display: none;">
-        <div class="user-avatar-circle" id="user-avatar-initials">ز</div>
-        <div class="user-text-meta">
-          <span class="user-display-name" id="user-display-name">مستخدم</span>
-          <span class="role-badge" id="user-role-badge">الدور</span>
+  <div class="app-shell">
+    <!-- القايمة الجانبية -->
+    <aside class="sidenav" id="sidenav">
+      <div class="sidenav-brand">
+        <img src="whatsi.png" alt="" class="brand-logo" />
+        <div>
+          <div class="brand-name">Whatsi</div>
+          <div class="brand-sub">رقابة جودة المبيعات</div>
         </div>
-        <button class="header-action-btn board-only-btn" id="header-btn-users" onclick="openUsersModal()" title="إدارة المستخدمين والصلاحيات">
-          <span>👥 إدارة المستخدمين</span>
-        </button>
-        <button class="header-action-btn logout-btn" onclick="handleLogout()" title="تسجيل الخروج">
-          <span>🚪 خروج</span>
-        </button>
       </div>
-    </div>
-  </header>
 
-  <!-- Main Viewport -->
-  <main class="app-main-viewport">
+      <nav class="sidenav-nav" aria-label="الصفحات">
+        <div class="nav-group-label">التقارير</div>
+          <button class="nav-item active" data-page="overview" onclick="goPage('overview')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h8V3H3zM13 21h8V11h-8zM13 3v6h8V3zM3 21h8v-6H3z"/></svg><span class="nav-label">نظرة عامة</span><span class="nav-badge" hidden></span></button>
+          <button class="nav-item" data-page="conduct" onclick="goPage('conduct')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/><path d="M12 8v4M12 16h.01"/></svg><span class="nav-label">السلوك والمخالفات</span><span class="nav-badge" hidden></span></button>
+          <button class="nav-item" data-page="speed" onclick="goPage('speed')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6"/></svg><span class="nav-label">سرعة الرد</span><span class="nav-badge" hidden></span></button>
+          <button class="nav-item" data-page="hours" onclick="goPage('hours')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/></svg><span class="nav-label">الحضور والمواعيد</span><span class="nav-badge" hidden></span></button>
+          <button class="nav-item" data-page="audio" onclick="goPage('audio')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v4"/></svg><span class="nav-label">الفويسات</span><span class="nav-badge" hidden></span></button>
+          <button class="nav-item" data-page="questions" onclick="goPage('questions')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 015 .5c0 1.7-2.5 2-2.5 3.5M12 17h.01"/></svg><span class="nav-label">أسئلة بلا إجابة</span><span class="nav-badge" hidden></span></button>
+          <button class="nav-item" data-page="history" onclick="goPage('history')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/></svg><span class="nav-label">تطور التقييم</span><span class="nav-badge" hidden></span></button>
+        <div class="nav-sep"></div>
+        <button class="nav-item" data-page="lookup" onclick="goPage('lookup')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><span class="nav-label">بحث عن طالب</span></button>
 
-    <!-- AI AUDIT & REPORT DASHBOARD -->
-    <section id="view-dashboard" class="viewport-view active">
-      <div class="web-dashboard-scroll">
+        <div class="nav-group-label board-group" id="nav-admin-label">الإدارة</div>
+        <button class="nav-item toolbar-btn" onclick="openWorkSchedulesModal()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="nav-label">مواعيد الموظفين</span></button>
+        <button class="nav-item toolbar-btn" onclick="openSettingsModal()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/></svg><span class="nav-label">الأرقام المستبعدة</span></button>
+        <button class="nav-item toolbar-btn" onclick="openCostSettings()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.5-1.5-2.5-1.5-1.4 0-2.5.8-2.5 2s1.1 1.6 2.5 2 2.5.8 2.5 2-1.1 2-2.5 2c-1 0-2-.5-2.5-1.5M12 6v2M12 16v2"/></svg><span class="nav-label">التكلفة ودقة التقييم</span></button>
+        <button class="nav-item board-only-btn" id="header-btn-users" onclick="openUsersModal()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.4-5 6.5-5s5.7 1.5 6.5 5M16 4.5a3.5 3.5 0 010 7M18 15c2 .6 3.2 2.2 3.5 5"/></svg><span class="nav-label">المستخدمين</span></button>
+        <button class="nav-item toolbar-btn" onclick="testGeminiConnection()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span class="nav-label">فحص الاتصال</span></button>
+      </nav>
         
-        <!-- Top KPI Overview Cards -->
-        <section class="web-kpi-grid">
-          <div class="web-kpi-card">
-            <div class="web-kpi-value" id="stat-chats">0</div>
-            <div class="web-kpi-label">💬 إجمالي المحادثات</div>
+      <div class="sidenav-foot">
+        <div class="live-status" title="الأرقام بتتحدث لوحدها أول ما رسالة جديدة توصل"><span class="live-pulse-dot"></span><span id="sse-status-label">متصل</span></div>
+        <div class="user-menu-wrap" id="user-header-pill" style="display: none;">
+          <button class="user-chip" onclick="toggleUserMenu(event)">
+            <span class="user-avatar-circle" id="user-avatar-initials">ز</span>
+            <span class="user-text-meta">
+              <span class="user-display-name" id="user-display-name">مستخدم</span>
+              <span class="role-badge" id="user-role-badge">الدور</span>
+            </span>
+          </button>
+          <div class="user-menu hidden" id="user-menu">
+            <button onclick="toggleTheme()"><span id="theme-toggle">🌙</span> تغيير الوضع (نهاري / ليلي)</button>
+            <button class="danger" onclick="handleLogout()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/></svg> تسجيل الخروج</button>
           </div>
-          <div class="web-kpi-card">
-            <div class="web-kpi-value" id="stat-messages">0</div>
-            <div class="web-kpi-label">📩 إجمالي الرسائل</div>
+        </div>
+      </div>
+    </aside>
+    <div class="sidenav-scrim" onclick="toggleSidenav(false)"></div>
+
+    <!-- المحتوى -->
+    <div class="app-body" id="app-body" data-page="overview">
+      <header class="topbar">
+        <button class="icon-btn mobile-only" onclick="toggleSidenav(true)" aria-label="القايمة"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+        <div class="topbar-title">
+          <h1 id="page-title">نظرة عامة</h1>
+          <p id="page-desc">أهم الأرقام وأداء كل سيلز في الفترة المختارة</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="alerts-wrap">
+            <button class="icon-btn alerts-btn" id="header-btn-alerts" onclick="toggleAlertsPanel()" title="تنبيهات فورية"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0112 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 004 0"/></svg><b class="alerts-badge hidden" id="alerts-badge">0</b></button>
+            <div class="alerts-panel hidden" id="alerts-panel"></div>
           </div>
-          <div class="web-kpi-card sales">
-            <div class="web-kpi-value" id="stat-sales-messages">0</div>
-            <div class="web-kpi-label">👔 رسائل المبيعات</div>
+          <button class="btn btn-primary" onclick="openManagerPdf()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 00-2 2v14a2 2 0 002 2h12a2 2 0 002-2V9z"/><path d="M14 3v6h6M9 14h6M9 17h4"/></svg><span>تقرير PDF</span></button>
+          <div class="tools-wrap">
+            <button class="icon-btn" onclick="toggleToolsMenu(event)" title="خيارات أكتر"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></button>
+            <div class="tools-menu hidden" id="tools-menu">
+              <button onclick="exportCsvLeads()">تصدير العملاء Excel</button>
+              <button onclick="generateReport()">إعادة تحليل الفترة</button>
+              <button onclick="refreshLiveData()">تحديث الأرقام</button>
+            </div>
           </div>
-          <div class="web-kpi-card customer">
-            <div class="web-kpi-value" id="stat-customer-messages">0</div>
-            <div class="web-kpi-label">👤 رسائل العملاء</div>
-          </div>
-          <div class="web-kpi-card leads">
-            <div class="web-kpi-value" id="stat-leads">0</div>
-            <div class="web-kpi-label">🎯 ليدات جديدة اليوم</div>
-          </div>
-          <div class="web-kpi-card followup">
-            <div class="web-kpi-value" id="stat-followups">0</div>
-            <div class="web-kpi-label">🔄 متابعات (فولو أب)</div>
-          </div>
+        </div>
+      </header>
+
+      <div class="filterbar">
+        <div class="segmented" role="group" aria-label="الفترة">
+          <button class="period-btn active" id="report-today-btn" onclick="setPeriodAndGenerate('today')">اليوم</button>
+          <button class="period-btn" id="report-yesterday-btn" onclick="setPeriodAndGenerate('yesterday')">أمس</button>
+          <button class="period-btn" id="report-last48-btn" onclick="setPeriodAndGenerate('last48h')">يومين</button>
+          <button class="period-btn" id="report-last7days-btn" onclick="setPeriodAndGenerate('last7days')">7 أيام</button>
+          <button class="period-btn" id="report-month-btn" onclick="setPeriodAndGenerate('thisMonth')">الشهر</button>
+        </div>
+        <label class="select-field">
+          <span>السيلز</span>
+          <select id="report-account"><option value="">كل الفريق</option></select>
+        </label>
+        <span class="filter-note" id="report-subtitle-text"></span>
+      </div>
+
+      <main class="page" id="page-main">
+        <div id="capture-alert" class="capture-alert hidden" role="alert"></div>
+
+        <section class="kpi-strip web-kpi-grid">
+          <div class="kpi web-kpi-card"><div class="web-kpi-label">المحادثات</div><div class="web-kpi-value" id="stat-chats">0</div></div>
+          <div class="kpi web-kpi-card leads"><div class="web-kpi-label">ليدات جديدة</div><div class="web-kpi-value" id="stat-leads">0</div></div>
+          <div class="kpi web-kpi-card followup"><div class="web-kpi-label">متابعات</div><div class="web-kpi-value" id="stat-followups">0</div></div>
+          <div class="kpi web-kpi-card sales"><div class="web-kpi-label">رسائل السيلز</div><div class="web-kpi-value" id="stat-sales-messages">0</div></div>
+          <div class="kpi web-kpi-card customer"><div class="web-kpi-label">رسائل الطلاب</div><div class="web-kpi-value" id="stat-customer-messages">0</div></div>
+          <div class="kpi web-kpi-card"><div class="web-kpi-label">كل الرسائل</div><div class="web-kpi-value" id="stat-messages">0</div></div>
         </section>
-
-        <!-- Main Report Section -->
-        <div class="report-view">
-          
-          <!-- Filters Header -->
-          <div class="report-header">
-            <div class="report-header-info">
-              <h2 class="report-title">تقرير أداء وجودة فريق المبيعات</h2>
-              <p class="report-subtitle" id="report-subtitle-text"></p>
-            </div>
-            <div class="report-header-actions">
-              <div class="report-account-filter">
-                <label for="report-account">الحساب:</label>
-                <select id="report-account">
-                  <option value="">كل الحسابات</option>
-                </select>
-              </div>
-              <div class="report-period-actions" role="group" aria-label="فترة التقرير">
-                <button class="period-btn active" id="report-today-btn" onclick="setPeriodAndGenerate('today')">تقرير اليوم</button>
-                <button class="period-btn" id="report-yesterday-btn" onclick="setPeriodAndGenerate('yesterday')">تقرير أمس</button>
-                <button class="period-btn" id="report-last48-btn" onclick="setPeriodAndGenerate('last48h')">تقرير أمس واليوم</button>
-                <button class="period-btn" id="report-last7days-btn" onclick="setPeriodAndGenerate('last7days')">تقرير آخر 7 أيام</button>
-                <button class="period-btn" id="report-month-btn" onclick="setPeriodAndGenerate('thisMonth')">تقرير الشهر</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Quick Action Toolbar -->
-          <div class="report-toolbar">
-            <button class="toolbar-btn" onclick="openWorkSchedulesModal()" title="تحديد مواعيد وساعات عمل الموظفين">
-              <span class="tb-icon">⏰</span>
-              <span>مواعيد وساعات العمل</span>
-            </button>
-            <button class="toolbar-btn" onclick="openSettingsModal()" title="أرقام المدير والفريق اللي شاتاتها متتقيّمش ومتظهرش في التقارير">
-              <span class="tb-icon">🛡️</span>
-              <span>الأرقام المستبعدة</span>
-            </button>
-            <button class="toolbar-btn" onclick="testGeminiConnection()" title="فحص اتصال واتسي">
-              <span class="tb-icon">⚡</span>
-              <span>فحص اتصال واتسي</span>
-            </button>
-            <button class="toolbar-btn" onclick="refreshLiveData()" title="تحديث الإحصائيات الفورية">
-              <span class="tb-icon">🔄</span>
-              <span>تحديث الإحصائيات</span>
-            </button>
-          </div>
 
           <!-- Content Output -->
           <div class="report-content-area" id="report-content-area">
@@ -887,11 +870,6 @@
 
             <!-- Output State -->
             <div class="report-output hidden" id="report-output">
-              <div class="report-actions" style="margin-bottom: 16px;">
-                <button class="action-btn pdf-btn" onclick="openManagerPdf()">📄 تقرير PDF للمدير</button>
-                <button class="action-btn export-btn" onclick="exportCsvLeads()">📊 تصدير Excel للعملاء</button>
-                <button class="action-btn refresh-btn" onclick="generateReport()">🔄 إعادة التحليل</button>
-              </div>
               <div class="report-text" id="report-text"></div>
             </div>
 
@@ -978,12 +956,10 @@
 
           </div>
 
-        </div>
 
-      </div>
-    </section>
-
-  </main>
+      </main>
+    </div>
+  </div>
 
   <!-- ===== MODALS ===== -->
 
@@ -1017,7 +993,7 @@
               </div>
               <div class="time-field">
                 <label class="input-sublabel" for="account-work-end">وقت نهاية العمل (يومياً):</label>
-                <input type="time" id="account-work-end" value="19:00" class="time-input" />
+                <input type="time" id="account-work-end" value="18:00" class="time-input" />
               </div>
             </div>
 
@@ -1054,7 +1030,7 @@
         <button class="modal-close" onclick="closeWorkSchedulesModal()">✕</button>
       </div>
       <div class="modal-body modal-scrollable">
-        <p class="modal-intro">حدد لكل موظف مبيعات ساعات عمله المحددة (مثلاً من 10 ص إلى 7 م) وأيام عمله لتفادي احتساب ساعات الليل والإجازات كتأخير في الرد.</p>
+        <p class="modal-intro">حدد لكل موظف مبيعات ساعات عمله المحددة (مثلاً من 10 ص إلى 6 م) وأيام عمله لتفادي احتساب ساعات الليل والإجازات كتأخير في الرد.</p>
         <div id="schedules-accounts-list" class="schedules-accounts-list"></div>
       </div>
       <div class="modal-footer">
@@ -1081,6 +1057,28 @@
         <button class="modal-btn cancel" onclick="closeSettingsModal()">إغلاق</button>
         <button class="modal-btn save" onclick="saveInternalSettings()">حفظ الإعدادات</button>
       </div>
+    </div>
+  </div>
+
+  <div id="chat-modal" class="modal hidden">
+    <div class="modal-backdrop" onclick="document.getElementById('chat-modal').classList.add('hidden')"></div>
+    <div class="modal-content modal-large">
+      <div class="modal-header">
+        <h3>💬 الشات كامل</h3>
+        <button class="modal-close" onclick="document.getElementById('chat-modal').classList.add('hidden')">✕</button>
+      </div>
+      <div class="modal-body" id="chat-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="cost-modal" class="modal hidden">
+    <div class="modal-backdrop" onclick="document.getElementById('cost-modal').classList.add('hidden')"></div>
+    <div class="modal-content modal-medium">
+      <div class="modal-header">
+        <h3>💰 التكلفة ودقة التقييم (آخر 30 يوم)</h3>
+        <button class="modal-close" onclick="document.getElementById('cost-modal').classList.add('hidden')">✕</button>
+      </div>
+      <div class="modal-body" id="cost-modal-body">جاري التحميل...</div>
     </div>
   </div>
 
@@ -1154,7 +1152,7 @@
               </tr>
             </thead>
             <tbody id="users-table-body">
-              <tr><td colspan="5" style="text-align:center; padding: 24px; color: #8696a0;">جاري تحميل المستخدمين...</td></tr>
+              <tr><td colspan="5" style="text-align:center; padding: 24px; color: var(--text-2);">جاري تحميل المستخدمين...</td></tr>
             </tbody>
           </table>
         </div>
@@ -1189,7 +1187,7 @@
 
           <div style="margin-bottom: 14px;">
             <label class="input-label" for="user-edit-password">كلمة السر *</label>
-            <input type="password" id="user-edit-password" class="modal-input" placeholder="كلمة السر (4 أحرف فأكثر)" autocomplete="new-password" />
+            <input type="password" id="user-edit-password" class="modal-input" placeholder="كلمة السر (8 حروف على الأقل، حروف وأرقام)" autocomplete="new-password" />
             <p class="input-hint" id="user-password-hint">عند تعديل مستخدم موجود، اترك هذا الحقل فارغاً للإبقاء على كلمة السر الحالية دون تغيير.</p>
           </div>
 
@@ -1222,10 +1220,10 @@
             <!-- Specific accounts checklist -->
             <div id="specific-accounts-selector" class="specific-accounts-selector" style="display: none;">
               <div class="selector-header">
-                <span style="font-size: 0.8rem; color: #8696a0;">اختر خطوط السيلز المصرح بها:</span>
+                <span style="font-size: 0.8rem; color: var(--text-2);">اختر خطوط السيلز المصرح بها:</span>
                 <div class="selector-actions">
                   <button type="button" class="text-btn" onclick="toggleAllUserAccounts(true)">تحديد الكل</button>
-                  <span style="color:#54656f;">·</span>
+                  <span style="color:var(--text-3);">·</span>
                   <button type="button" class="text-btn" onclick="toggleAllUserAccounts(false)">إلغاء التحديد</button>
                 </div>
               </div>

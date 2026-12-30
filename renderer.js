@@ -103,20 +103,20 @@ window.toggleScheduleInputs = function() {
 function getScheduleFromModal() {
   const enabled = document.getElementById('account-schedule-enabled').checked;
   const start = document.getElementById('account-work-start').value || '10:00';
-  const end = document.getElementById('account-work-end').value || '19:00';
+  const end = document.getElementById('account-work-end').value || '18:00';
   const checks = document.querySelectorAll('input[name="work-day-check"]:checked');
   const workDays = Array.from(checks).map(cb => Number(cb.value));
   return { enabled, start, end, workDays };
 }
 
 function setScheduleToModal(schedule = null) {
-  const s = schedule || { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
+  const s = schedule || { enabled: true, start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
   const enabledEl = document.getElementById('account-schedule-enabled');
   if (enabledEl) enabledEl.checked = s.enabled !== false;
   const startEl = document.getElementById('account-work-start');
   if (startEl) startEl.value = s.start || '10:00';
   const endEl = document.getElementById('account-work-end');
-  if (endEl) endEl.value = s.end || '19:00';
+  if (endEl) endEl.value = s.end || '18:00';
   const workDays = Array.isArray(s.workDays) ? s.workDays.map(Number) : [6, 0, 1, 2, 3, 4];
   document.querySelectorAll('input[name="work-day-check"]').forEach(cb => {
     cb.checked = workDays.includes(Number(cb.value));
@@ -332,7 +332,7 @@ window.openWorkSchedulesModal = function() {
     container.innerHTML = '<p class="modal-intro" style="text-align:center; padding: 20px;">لا توجد حسابات مبيعات مسجلة حالياً.</p>';
   } else {
     for (const acc of accounts) {
-      const schedule = acc.schedule || { enabled: true, start: '10:00', end: '19:00', workDays: [6, 0, 1, 2, 3, 4] };
+      const schedule = acc.schedule || { enabled: true, start: '10:00', end: '18:00', workDays: [6, 0, 1, 2, 3, 4] };
       const card = document.createElement('div');
       card.className = 'schedule-account-card';
       const initial = (acc.name || '').charAt(0).toUpperCase() || 'ح';
@@ -342,7 +342,7 @@ window.openWorkSchedulesModal = function() {
         : 'طوال الأسبوع';
 
       const hoursText = schedule.enabled !== false
-        ? `من ${schedule.start || '10:00'} إلى ${schedule.end || '19:00'}`
+        ? `من ${schedule.start || '10:00'} إلى ${schedule.end || '18:00'}`
         : 'غير محدد (متاح دائماً)';
 
       card.innerHTML = `

@@ -63,8 +63,8 @@
   function payCards(t) {
     const card = (cls, value, label, tag, has) => `<div class="pay ${has ? cls : 'zero'}"><b>${value}</b><span>${label}</span>${has ? `<em>${tag}</em>` : ''}</div>`;
     return `<div class="pay-grid">
-      ${card('bonus', t.bonusDays ? dur(t.bonusMin) : '—', `شغل فعلي قبل ميعاده · في ${daysAr(t.bonusDays)}`, 'بونص', t.bonusDays)}
-      ${card('ot', t.overtimeDays ? dur(t.overtimeMin) : '—', `شغل فعلي بعد ميعاده أو يوم إجازته · في ${daysAr(t.overtimeDays)}`, 'أوفر تايم', t.overtimeDays)}
+      ${card('bonus', t.bonusDays ? dur(t.bonusMin) : '—', `شغل فعلي قبل بداية الشيفت · في ${daysAr(t.bonusDays)}`, 'بونص', t.bonusDays)}
+      ${card('ot', t.overtimeDays ? dur(t.overtimeMin) : '—', `شغل فعلي بعد نهاية الشيفت أو يوم الإجازة · في ${daysAr(t.overtimeDays)}`, 'أوفر تايم', t.overtimeDays)}
       ${card('cut', t.lateDays ? dur(t.lateMin) : '—', `تأخير عن ميعاده · في ${daysAr(t.lateDays)}`, 'خصم', t.lateDays)}
       ${card('cut', t.slackDays ? dur(t.slackMin) : '—', `تكاسل والطلاب مستنيين · في ${daysAr(t.slackDays)}`, 'خصم', t.slackDays)}
       ${card('cut', t.absentDays || '—', 'يوم غياب / من غير نشاط', 'خصم', t.absentDays)}
@@ -73,14 +73,14 @@
 
   function payTable(reps) {
     return `<table class="pay-table">
-      <thead><tr><th>السيلز</th><th>بونص<br>(شغل قبل ميعاده)</th><th>أوفر تايم<br>(شغل بعد ميعاده / الإجازة)</th><th>تأخير<br>(خصم)</th><th>تكاسل<br>(خصم)</th><th>غياب<br>(خصم)</th><th>مشي بدري</th></tr></thead>
+      <thead><tr><th>السيلز</th><th>بونص<br>(قبل الشيفت)</th><th>أوفر تايم<br>(بعد الشيفت / الإجازة)</th><th>تأخير<br>(خصم)</th><th>تكاسل<br>(خصم)</th><th>غياب<br>(خصم)</th><th>مشي قبل آخر الشيفت</th></tr></thead>
       <tbody>${reps.map(r => { const t = r.totals; return `<tr>
         <td><b>${esc(r.accountName)}</b><br><small>اشتغل ${t.daysWorked} من ${t.workDays} يوم</small></td>
         <td>${cell(t.bonusDays, t.bonusMin, 'c-bonus')}</td>
         <td>${cell(t.overtimeDays, t.overtimeMin, 'c-ot')}</td>
         <td>${cell(t.lateDays, t.lateMin, 'c-bad')}</td>
         <td>${cell(t.slackDays, t.slackMin, 'c-bad')}</td>
-        <td>${t.absentDays ? `<span class="c-bad">${t.absentDays} يوم</span>` : '<span class="c-zero">—</span>'}</td>
+        <td>${t.absentDays ? `<span class="c-bad">${t.absentDays} يوم</span>` : '<span class="c-zero">—</span>'}${t.offlineDays ? `<br><small class="c-muted">+ ${t.offlineDays} يوم البرنامج كان مقفول (مش محسوب)</small>` : ''}</td>
         <td>${t.earlyLeaveDays ? `${t.earlyLeaveDays} يوم<br><small>${dur(t.earlyLeaveMin)}</small>` : '<span class="c-zero">—</span>'}</td>
       </tr>`; }).join('')}</tbody></table>`;
   }
@@ -139,14 +139,14 @@
       </div>
       ${compare}
       <p class="note">
-        • <b>بونص:</b> وقت الشغل الفعلي قبل ميعاد السيلز. • <b>أوفر تايم:</b> وقت الشغل الفعلي بعد ميعاده، أو بعد 12 بالليل، أو يوم إجازته.
+        • <b>بونص:</b> وقت الشغل الفعلي قبل بداية الشيفت (من 6 ص). • <b>أوفر تايم:</b> وقت الشغل الفعلي بعد نهاية الشيفت، أو بعد 12 بالليل، أو يوم الإجازة.
         • <b>وقت الشغل الفعلي:</b> الرسايل اللي بينها 15 دقيقة أو أقل تتحسب شغل متصل، ومدتها من أول رسالة لآخر رسالة + دقيقة. يعني لو رد رسالة واحدة الساعة 10 بالليل تتحسب دقيقة واحدة بس، مش 4 ساعات. أقل من 5 دقايق مش بيتحسب بونص أو أوفر تايم.
         • <b>تأخير:</b> أول رسالة بعد ميعاده بأكتر من ${data.policy.graceMin} دقيقة. • <b>تكاسل:</b> ${data.policy.idleGapMin} دقيقة أو أكتر جوه الشيفت (بين أول وآخر رسالة) فيها طالب مستني رد والسيلز مبعتش ولا رسالة لأي حد. الطالب يتحسب مستني لو سأل أو طلب حاجة أو بعت فويس، أو لو السيلز رد عليه في نفس اليوم.
         • <b>غياب:</b> يوم عمل مفيهوش ولا رسالة من السيلز، يا إما غاب يا إما البرنامج كان مقفول.</p>`;
   }
 
   const EXTRA_KINDS = new Set(['bonus', 'overtime', 'outside']);
-  const shiftTags = d => { const l = d.tags.filter(t => !EXTRA_KINDS.has(t.kind)); return l.length ? l : [{ cls: 'dim', text: d.isWorkDay ? '—' : 'إجازة' }]; };
+  const shiftTags = d => { const l = d.tags.filter(t => !EXTRA_KINDS.has(t.kind)); return l.length ? l : [{ cls: 'dim', text: d.isWorkDay ? '—' : `إجازة (${d.weekday})` }]; };
   const durLabel = m => !m ? '—' : m < 60 ? `${m} د` : `${Math.floor(m / 60)} س${m % 60 ? ` ${m % 60} د` : ''}`;
   function attendanceTable(rep) {
     const rows = rep.days.map(d => `<tr class="${!d.isWorkDay && !d.salesMsgs ? 'row-dim' : ''}">
@@ -207,7 +207,7 @@
       ${d.hours.map(h => `<td class="h ${h.cls}" title="${h.waitingMin} د انتظار">${h.cls === 'active' ? h.sales : h.cls === 'neglect' ? '✕' : ''}</td>`).join('')}
       <td class="sum">${d.isWorkDay && d.shiftHours ? splitLine(d.shiftSplit, '<br>') : '—'}</td>
     </tr>`).join('');
-    return `<h3>النشاط ساعة بساعة جوه الشيفت (من ${rep.schedule.startLabel} لـ ${rep.schedule.endLabel})</h3>
+    return `<h3>النشاط ساعة بساعة جوه الشيفت (من ${esc(rep.schedule.startLabel)} لـ ${esc(rep.schedule.endLabel)})</h3>
       <div class="legend"><span><i class="h active"></i>فيها ولو رسالة (الرقم = عدد رسايله)</span><span><i class="h neglect"></i>مبعتش ولا رسالة وفي طالب مستني</span><span><i class="h quiet"></i>هادي: مفيش طلاب مستنيين</span><span><i class="h off"></i>إجازة</span></div>
       <table class="heat"><thead><tr><th>اليوم</th>${head}<th>الوقت الحقيقي بالدقايق</th></tr></thead><tbody>${rows}</tbody></table>
       <p class="note">الساعة بتتلون لو فيها ولو رسالة واحدة، فممكن تبقى ملونة وفيها تكاسل. الوقت الحقيقي بالدقايق في الجدول اللي بعده.</p>`;
@@ -495,8 +495,8 @@
       </div>
       <h2 class="sec ot">⏰ البونص والأوفر تايم (الشغل برة مواعيد العمل)</h2>
       <div class="kpis">
-        ${kpi(t.bonusDays ? durLabel(t.bonusMin) : '—', `بونص: شغل قبل ميعاده${t.bonusDays ? ` في ${daysAr(t.bonusDays)}` : ''}`, t.bonusDays ? 'bonus' : '')}
-        ${kpi(t.overtimeDays ? durLabel(t.overtimeMin) : '—', `أوفر تايم: بعد ميعاده أو بالليل أو يوم الإجازة${t.overtimeDays ? ` في ${daysAr(t.overtimeDays)}` : ''}`, t.overtimeDays ? 'ot' : '')}
+        ${kpi(t.bonusDays ? durLabel(t.bonusMin) : '—', `بونص: شغل قبل ${esc(rep.schedule.startShort || '10')}${t.bonusDays ? ` في ${daysAr(t.bonusDays)}` : ''}`, t.bonusDays ? 'bonus' : '')}
+        ${kpi(t.overtimeDays ? durLabel(t.overtimeMin) : '—', `أوفر تايم: بعد ${esc(rep.schedule.endShort || '6')} أو بالليل أو يوم الإجازة${t.overtimeDays ? ` في ${daysAr(t.overtimeDays)}` : ''}`, t.overtimeDays ? 'ot' : '')}
         ${kpi(durLabel(t.outsideWorkMin), `إجمالي الشغل الفعلي برة المواعيد · ${t.outsideMsgs || 0} رسالة`)}
         ${kpi(t.outsideChats, 'شات اتكلم فيه برة مواعيد العمل', t.outsideChats ? 'ot' : '')}
       </div>

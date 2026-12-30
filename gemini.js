@@ -562,10 +562,10 @@ function normalizeChatQc(out) {
  * توليد/تحديث ملف الطالب + تقييم QC للشات في طلب واحد (أرخص من طلبين).
  * يرجع { success, brief, qc, model }.
  */
-async function generateCustomerBrief({ customerName, customerPhone, messages, existingBrief = '', accountId = null }) {
+async function generateCustomerBrief({ customerName, customerPhone, messages, existingBrief = '', accountId = null, managerNote = '' }) {
   const prompt = `
 بيانات الطالب: الاسم: ${customerName || 'غير محدد'} — الهاتف: ${customerPhone || 'غير محدد'}
-${existingBrief ? `## ملف الطالب السابق:\n${existingBrief}\n` : '## لا يوجد ملف سابق لهذا الطالب.\n'}
+${existingBrief ? `## ملف الطالب السابق:\n${existingBrief}\n` : '## لا يوجد ملف سابق لهذا الطالب.\n'}${managerNote ? `## ملاحظة المدير على التقييم السابق (قال إنه غلط):\n${managerNote}\nراجع الحكم على ضوء الملاحظة دي: صحّح اللي الشات نفسه بيثبت إنه غلط، ومتغيرش حاجة الشات بيثبتها لمجرد إن المدير قال كده.\n` : ''}
 ## سجل المحادثة:
 ${formatChatForQc(messages, customerName) || 'لا توجد رسائل مسجلة.'}`;
 

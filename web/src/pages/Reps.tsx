@@ -64,7 +64,7 @@ function SkillMap({ reps, onOpen }: { reps: Rep[]; onOpen: (id: string) => void 
   const seen = useSeen();
   return (
     <>
-      <div className="overflow-x-auto">
+      <div className="relative overflow-x-auto">
         <table className="w-full min-w-184 table-fixed border-separate border-spacing-1">
           <thead>
             <tr className="text-xs text-muted"><th className="sticky start-0 z-10 w-28 bg-surface text-start font-normal sm:w-36"><span className="sr-only">السيلز</span></th>{AXES.map((a) => <th key={a.key} scope="col" className="px-1 pb-2 align-bottom font-normal">{a.title}</th>)}</tr>
