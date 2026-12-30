@@ -11,7 +11,7 @@ note() { echo "⚠️  $1"; warn=$((warn+1)); }
 
 echo "== البورتات المفتوحة للإنترنت"
 if command -v ss >/dev/null; then
-  exposed=$(ss -ltnH | awk '{print $4}' | grep -vE '^(127\.0\.0\.1|\[::1\]|::1):' | sed 's/.*://' | sort -un | tr '\n' ' ')
+  exposed=$(ss -ltnH | awk '{print $4}' | grep -vE '^(127\.[0-9.]+(%[[:alnum:]]+)?|\[::1\]|::1):' | sed 's/.*://' | sort -un | tr '\n' ' ')
   for p in $exposed; do
     case "$p" in
       22|80|443) ok "بورت $p مفتوح (طبيعي)";;
@@ -46,7 +46,7 @@ if [ -f "$ENV" ]; then
   perm=$(stat -c %a "$ENV")
   [ "$perm" = "600" ] || [ "$perm" = "400" ] && ok ".env صلاحياته $perm" || fail ".env صلاحياته $perm (لازم chmod 600)"
   grep -qE '^DATABASE_URL=.*://postgres:' "$ENV" && note "الداتابيز بتستخدم مستخدم postgres (الأدمن). الأفضل مستخدم خاص للبرنامج"
-  grep -qE '^REDIS_URL=redis://(127\.0\.0\.1|localhost)' "$ENV" && note "Redis من غير كلمة سر. ضيف requirepass وحطها في REDIS_URL"
+  grep -qE '^REDIS_URL="?redis://(127\.0\.0\.1|localhost)' "$ENV" && note "Redis من غير كلمة سر. ضيف requirepass وحطها في REDIS_URL"
   grep -qE '^(DASHBOARD_HOST|HOST)=0\.0\.0\.0' "$ENV" && fail "HOST=0.0.0.0 في .env: الموقع بيسمع على كل الشبكات"
 else
   note "مفيش .env في $APP_DIR"
