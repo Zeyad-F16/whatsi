@@ -58,18 +58,39 @@ QC_BATCH_SIZE=40         # أقصى عدد شاتات في الدورة الوا
 
 ## الأمان على السيرفر (لازم)
 
-الموقع بقى بيسمع على `127.0.0.1:3050` بس، والدخول من برة لازم يكون عن طريق Nginx بـ HTTPS.
+البرنامج عليه شاتات وأرقام الطلاب وفويساتهم، فكل خطوة هنا مطلوبة. بعد ما تخلص شغّل الفحص:
 
-1. **Nginx** (مثال `/etc/nginx/sites-available/whatsi`):
+```bash
+sudo bash scripts/security-check.sh     # قراءة بس، بيطلع ❌ لكل حاجة لسه مفتوحة
+```
+
+### 1. الموقع وراه Nginx بـ HTTPS بس
+
+الموقع بيسمع على `127.0.0.1:3050`، ومحدش يوصله من برة غير من Nginx.
 
 ```nginx
+# /etc/nginx/conf.d/whatsi-limits.conf
+limit_req_zone $binary_remote_addr zone=whatsi_login:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=whatsi_api:10m rate=30r/s;
+server_tokens off;
+```
+
+```nginx
+# /etc/nginx/sites-available/whatsi
 server {
     listen 443 ssl http2;
     server_name whatsi.khatwa-study.com;
     ssl_certificate     /etc/letsencrypt/live/whatsi.khatwa-study.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/whatsi.khatwa-study.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 2m;
 
-    location / {
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    location ~ /\. { deny all; }          # .env و .git وأي ملف مخفي
+
+    location = /api/auth/login {
+        limit_req zone=whatsi_login burst=5 nodelay;
         proxy_pass http://127.0.0.1:3050;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -77,28 +98,108 @@ server {
     }
     location /api/live-stream {
         proxy_pass http://127.0.0.1:3050;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
         proxy_buffering off;
         proxy_read_timeout 1h;
+    }
+    location / {
+        limit_req zone=whatsi_api burst=60 nodelay;
+        proxy_pass http://127.0.0.1:3050;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
     }
 }
 server { listen 80; server_name whatsi.khatwa-study.com; return 301 https://$host$request_uri; }
 ```
 
-   الشهادة: `sudo certbot --nginx -d whatsi.khatwa-study.com`
+الشهادة: `sudo certbot --nginx -d whatsi.khatwa-study.com`، وبعدها `sudo nginx -t && sudo systemctl reload nginx`.
 
-2. **الجدار الناري**: افتح SSH وHTTPS بس، واقفل 3050 وبورتات الـ VNC:
+لو المديرين بيدخلوا من مكتب ثابت، الأقوى إنك تقفل الموقع على عناوين الـ IP بتاعتهم: `allow 1.2.3.4; deny all;` جوه `server`.
+
+### 2. الجدار الناري: SSH وHTTPS بس
 
 ```bash
+sudo ufw default deny incoming
 sudo ufw allow OpenSSH && sudo ufw allow 'Nginx Full'
-sudo ufw deny 3050 && sudo ufw deny 5900:5910/tcp && sudo ufw deny 6080
 sudo ufw enable
 ```
 
-3. **الـ VNC**: يسمع على localhost بس (مثلاً `x11vnc -localhost` أو `websockify 127.0.0.1:6080`)، وتفتحه من جهازك بنفق SSH:
-   `ssh -L 6080:127.0.0.1:6080 user@server` وبعدها افتح `http://localhost:6080`.
+بورتات الموقع (3050) والداتابيز (5432) وRedis (6379) والـ VNC (5900–5910 و6080) متتفتحش أبدًا.
 
-4. **تطبيق إعداد الـ HOST الجديد**: `pm2 restart` مش بيقرا `ecosystem.config.js` تاني، فبعد ما Nginx يشتغل:
-   `pm2 delete whatsi-dashboard && pm2 start ecosystem.config.js && pm2 save`
+### 3. الـ VNC (أخطر نقطة: اللي يدخله يشوف واتساب كل السيلز)
+
+- يسمع على localhost بس: `x11vnc -localhost -rfbauth ~/.vnc/passwd` أو `vncserver -localhost yes`، ولو noVNC: `websockify 127.0.0.1:6080 127.0.0.1:5900`.
+- كلمة سر للـ VNC: `x11vnc -storepasswd` (أو `vncpasswd`)، طويلة ومختلفة عن أي كلمة سر تانية.
+- تفتحه من جهازك بنفق SSH بس:
+  `ssh -L 6080:127.0.0.1:6080 user@server` وبعدها `http://localhost:6080`.
+- لو لازم يتفتح من المتصفح من غير SSH: حطه ورا Nginx بـ HTTPS وكلمة سر (`auth_basic`) و`allow`/`deny` على IP المكتب. متفتحوش مباشرة أبدًا.
+
+### 4. SSH
+
+```bash
+# بعد ما تتأكد إن مفتاحك شغال (ssh-copy-id user@server)
+sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/; s/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+sudo systemctl reload ssh
+sudo apt install -y fail2ban unattended-upgrades
+sudo systemctl enable --now fail2ban
+sudo dpkg-reconfigure -plow unattended-upgrades
+```
+
+افتح جلسة SSH تانية وجرب الدخول قبل ما تقفل الأولى، عشان متقفلش نفسك بره السيرفر.
+
+### 5. الداتابيز وRedis
+
+- PostgreSQL: `listen_addresses = 'localhost'` في `postgresql.conf`، و`scram-sha-256` في `pg_hba.conf`.
+- مستخدم خاص للبرنامج بدل `postgres` (الأدمن):
+
+```sql
+CREATE USER whatsi WITH PASSWORD 'كلمة-سر-طويلة-عشوائية';
+GRANT CONNECT ON DATABASE whatsi_app TO whatsi;
+\c whatsi_app
+GRANT USAGE, CREATE ON SCHEMA public TO whatsi;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO whatsi;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO whatsi;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO whatsi;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO whatsi;
+```
+
+  وغيّر `DATABASE_URL` في `.env`. (الـ migrations ممكن تفضل تتعمل بمستخدم الأدمن.)
+- Redis: في `/etc/redis/redis.conf`: `bind 127.0.0.1 ::1` و`protected-mode yes` و`requirepass كلمة-سر-طويلة`، وبعدها `REDIS_URL=redis://:كلمة-السر@127.0.0.1:6379/0`.
+
+### 6. الملفات والتشغيل
+
+```bash
+chmod 600 .env                     # محدش غير صاحب البرنامج يقرا المفاتيح وكلمات السر
+chmod -R go-rwx audio_messages 2>/dev/null
+```
+
+- شغّل pm2 بمستخدم عادي مش `root`.
+- النسخ الاحتياطي: `pg_dump` كل يوم، متشفر (`gpg -c`)، ونسخة بره السيرفر. وجرّب ترجّع منها مرة.
+- لو `GEMINI_API_KEY` أو كلمة سر الداتابيز اتبعتوا لأي حد أو اتحطوا في مكان مكشوف: غيّرهم فورًا.
+
+### 7. تطبيق إعداد الـ HOST
+
+`pm2 restart` مش بيقرا `ecosystem.config.js` تاني، فبعد ما Nginx يشتغل:
+`pm2 delete whatsi-dashboard && pm2 start ecosystem.config.js && pm2 save`
+
+### الحماية اللي جوه البرنامج نفسه
+
+- **الدخول:** 5 محاولات غلط لنفس الاسم أو 20 من نفس الجهاز = قفل 15 دقيقة، وتنبيه على `ALERT_WEBHOOK_URL`. كل دخول ناجح أو فاشل بيتسجل في `pm2 logs` بالـ IP (ابحث عن `[Security]`).
+- **الجلسات:** التوكن مش بيتخزن في الداتابيز (بصمته بس)، ومدته 7 أيام (`SESSION_DAYS` في `.env`، أقصى 30). تغيير كلمة السر أو الصلاحيات بيخرّج المستخدم من كل الأجهزة.
+- **لو حساب اتسرق:** غيّر كلمة سره من الإعدادات (بيخرج من كل مكان فورًا)، أو `DELETE /api/users/:id/sessions`. المستخدم نفسه: `POST /api/auth/logout-all`.
+- **كلمات السر:** 10 حروف على الأقل وفيها حروف وأرقام. أي كلمة سر اتكتبت نص صريح في pgAdmin بتتشفر أول ما السيرفر يقوم.
+- **الطلبات:** 1200 طلب في الدقيقة لكل جهاز (`API_RATE_LIMIT_PER_MIN`)، وحجم الطلب 1 ميجا بالكتير.
+- **المتصفح:** CSP بيمنع أي سكريبت أو اتصال بره السيرفر، والموقع متتفتحش جوه iframe، وبيانات الـ API متتخزنش في الكاش.
+- **أخطاء السيرفر:** التفاصيل في الـ log بس، والمستخدم يشوف رسالة عامة.
+- **برنامج الواتساب (VNC):**
+  - أي لينك في شات بيتمنع يفتح نافذة جوه البرنامج.
+  - نوافذ واتساب متقدرش تروح لأي موقع غير واتساب.
+  - صلاحياتها الإشعارات والميكروفون والنسخ بس.
+  - أوامر الإدارة (مسح الرسايل، حفظ الحسابات) بتتقبل من الشاشة الرئيسية بس، ورسايل التسجيل لازم تكون من نافذة واتساب الحساب نفسه.
+  - المحاولات الممنوعة بتتسجل في `pm2 logs whatsi` تحت `[Security]`.
 
 ## تنبيهات فصل واتساب
 

@@ -15,6 +15,83 @@ const { Queue, Worker, UnrecoverableError } = require('bullmq');
 
 // تحميل متغيرات البيئة من .env
 require('dotenv').config({ path: path.join(__dirname, '.env') });
+
+// ===== حماية البرنامج (الأمان) =====
+// الشاشة الرئيسية بس هي اللي تقدر تبعت أوامر الإدارة (حفظ الحسابات، مسح الرسايل، DevTools...).
+// نوافذ واتساب تبعت رسايل التسجيل بس، وباسم الحساب اللي اتسجلت بيه، فصفحة غريبة متقدرش تزوّر بيانات.
+const WEBVIEW_CHANNELS = new Set([
+  'new-message-captured', 'message-changed', 'customer-phone-resolved', 'chat-unread-updated',
+  'preload-heartbeat', 'history-backfill-progress', 'fetch-audio-response', 'resync-chat-response',
+  'capture-error', 'new-audio-captured'
+]);
+const PRELOAD_PATH = path.join(__dirname, 'preload.js');
+const WHATSAPP_HOST = /^(?:[a-z0-9-]+\.)*(?:whatsapp\.com|whatsapp\.net)$/i;
+function isWhatsAppUrl(url) {
+  try { const u = new URL(url); return u.protocol === 'https:' && WHATSAPP_HOST.test(u.hostname); } catch (_) { return false; }
+}
+function isMainWindowSender(event) {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents
+    && (!event.senderFrame || event.senderFrame === mainWindow.webContents.mainFrame));
+}
+function ipcAllowed(channel, event, data) {
+  if (isMainWindowSender(event)) return true;
+  if (!WEBVIEW_CHANNELS.has(channel)) return false;
+  const info = webviewInfoMap.get(event.sender.id);
+  if (!info || !isWhatsAppUrl(event.sender.getURL())) return false;
+  // حساب في الرسالة غير الحساب اللي النافذة اتسجلت بيه = تزوير
+  if (data && typeof data === 'object' && data.accountId != null && String(data.accountId) !== String(info.accountId)) return false;
+  return true;
+}
+const rawIpcOn = ipcMain.on.bind(ipcMain);
+const rawIpcHandle = ipcMain.handle.bind(ipcMain);
+ipcMain.on = (channel, listener) => rawIpcOn(channel, (event, ...args) => {
+  if (!ipcAllowed(channel, event, args[0])) { console.warn(`[Security] blocked IPC "${channel}" from webContents ${event.sender.id}`); return; }
+  return listener(event, ...args);
+});
+ipcMain.handle = (channel, listener) => rawIpcHandle(channel, (event, ...args) => {
+  if (!ipcAllowed(channel, event, args[0])) { console.warn(`[Security] blocked IPC "${channel}" from webContents ${event.sender.id}`); throw new Error('blocked'); }
+  return listener(event, ...args);
+});
+
+// صلاحيات واتساب: الإشعارات والميكروفون والنسخ بس، ولصفحات واتساب بس. (مفيش فتح برامج خارجية ولا موقع ولا كاميرا)
+const ALLOWED_PERMISSIONS = new Set(['notifications', 'media', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen']);
+function permissionAllowed(webContents, permission, requestingOrigin, details) {
+  const origin = requestingOrigin || details?.requestingUrl || webContents?.getURL() || '';
+  if (!ALLOWED_PERMISSIONS.has(permission) || !isWhatsAppUrl(origin)) return false;
+  if (permission === 'media' && Array.isArray(details?.mediaTypes) && details.mediaTypes.includes('video')) return false;
+  return true;
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  // ممنوع فتح أي نافذة جديدة (لينك من طالب في الشات كان بيفتح نافذة جوه البرنامج بصلاحياته)
+  contents.setWindowOpenHandler(({ url }) => {
+    console.warn(`[Security] blocked new window: ${String(url).slice(0, 200)}`);
+    return { action: 'deny' };
+  });
+  contents.on('will-navigate', (event, url) => {
+    const type = contents.getType();
+    const mainUrl = require('url').pathToFileURL(path.join(__dirname, 'index.html')).href;
+    const ok = type === 'webview' ? isWhatsAppUrl(url) : (url === mainUrl || url.startsWith(mainUrl + '#'));
+    if (!ok) { event.preventDefault(); console.warn(`[Security] blocked navigation (${type}): ${String(url).slice(0, 200)}`); }
+  });
+  contents.on('will-redirect', (event, url) => {
+    if (contents.getType() === 'webview' && !isWhatsAppUrl(url)) { event.preventDefault(); console.warn(`[Security] blocked redirect: ${String(url).slice(0, 200)}`); }
+  });
+  // أي webview لازم يكون واتساب، وبالـ preload بتاعنا بس، ومن غير Node
+  contents.on('will-attach-webview', (event, webPreferences, params) => {
+    if (!isWhatsAppUrl(params.src)) {
+      event.preventDefault();
+      console.warn(`[Security] blocked webview: ${String(params.src).slice(0, 200)}`);
+      return;
+    }
+    webPreferences.preload = PRELOAD_PATH; // الـ preload بتاعنا بس، مهما اتكتب في الصفحة
+    webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
+    webPreferences.webSecurity = true;
+    webPreferences.allowRunningInsecureContent = false;
+    delete params.allowpopups;
+  });
+});
 // الافتراضي: نحفظ كل سجل الشات من أوله (زي database.js و report-service.js)
 const DATA_RETENTION_DAYS = Math.max(1, Number(process.env.DATA_RETENTION_DAYS || 36500));
 const DATA_RETENTION_MS = DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000;
@@ -993,15 +1070,19 @@ ipcMain.on('open-webview-devtools', (event, { webContentsId }) => {
 function setupWhatsAppSession(partitionName) {
   const sess = session.fromPartition(partitionName);
 
-  // السماح بجميع طلبات الصلاحيات
-  sess.setPermissionRequestHandler((webContents, permission, callback) => {
-    callback(true); // اسمح بكل شيء داخل واتساب
+  sess.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const ok = permissionAllowed(webContents, permission, details?.requestingUrl, details);
+    if (!ok) console.warn(`[Security] denied permission "${permission}" for ${String(details?.requestingUrl || '').slice(0, 120)}`);
+    callback(ok);
   });
+  sess.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
+    permissionAllowed(webContents, permission, requestingOrigin, details));
 }
 
 // استقبال طلب إعداد session من الـ renderer عند إنشاء كل webview
-ipcMain.on('setup-whatsapp-session', (event, { partition }) => {
+ipcMain.on('setup-whatsapp-session', (event, { partition } = {}) => {
   try {
+    if (typeof partition !== 'string' || !/^persist:[\w-]{1,80}$/.test(partition)) return;
     setupWhatsAppSession(partition);
   } catch (err) {
     console.error('[Main] Error setting up session:', err);

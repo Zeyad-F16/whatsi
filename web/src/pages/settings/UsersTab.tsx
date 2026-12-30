@@ -57,7 +57,7 @@ export function UserForm({ user, accounts, onClose, onSaved }: { user: SystemUse
   const save = async () => {
     if (!form.username.trim()) throw new Error('اكتب اسم المستخدم.');
     if (!user && !form.password) throw new Error('اكتب كلمة سر للمستخدم.');
-    if (form.password && (form.password.length < 8 || !/\p{L}/u.test(form.password) || !/\d/.test(form.password))) throw new Error('كلمة السر لازم تبقى 8 حروف أو أكتر، وفيها حروف وأرقام.');
+    if (form.password && (form.password.length < 10 || !/\p{L}/u.test(form.password) || !/\d/.test(form.password))) throw new Error('كلمة السر لازم تبقى 10 حروف أو أكتر، وفيها حروف وأرقام.');
     if (!board && !form.all && !form.allowed.length) throw new Error('اختار سيلز واحد على الأقل، أو خليه يشوف الكل.');
     const body = { username: form.username.trim(), name: form.name.trim() || form.username.trim(), role: form.role, allAccounts: board || form.all, allowedAccounts: board || form.all ? [] : form.allowed, ...(form.password ? { password: form.password } : {}) };
     await api(user ? `/users/${user.id}` : '/users', { method: user ? 'PUT' : 'POST', body });

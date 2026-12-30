@@ -48,7 +48,15 @@ function hashPassword(plainPassword) {
   return bcrypt.hashSync(String(plainPassword), 10);
 }
 
-const MIN_PASSWORD_LENGTH = 8;
+const MIN_PASSWORD_LENGTH = 10;
+// مدة الجلسة (بالأيام). بعدها لازم يدخل تاني.
+const SESSION_DAYS = Math.min(30, Math.max(1, Number(process.env.SESSION_DAYS) || 7));
+// التوكن نفسه مش بيتخزن: بنخزن بصمته بس، فلو الداتابيز اتسربت محدش يقدر يدخل بيها.
+function hashToken(token) {
+  return crypto.createHash('sha256').update(String(token || '').trim()).digest('hex');
+}
+// بيتقارن بيه لما الاسم مش موجود، عشان وقت الرد ميكشفش إن الاسم موجود أو لأ
+const DUMMY_HASH = bcrypt.hashSync('whatsi-not-a-real-password', 10);
 function assertStrongPassword(password) {
   const value = String(password || '');
   if (value.length < MIN_PASSWORD_LENGTH) throw new Error(`كلمة السر لازم تكون ${MIN_PASSWORD_LENGTH} حروف على الأقل`);
@@ -122,6 +130,7 @@ async function login(username, password) {
   });
 
   if (!user) {
+    bcrypt.compareSync(String(password), DUMMY_HASH);
     throw new Error('اسم المستخدم أو كلمة السر غير صحيحة');
   }
 
@@ -142,14 +151,14 @@ async function login(username, password) {
     }
   }
 
-  // إنشاء توكن الجلسة (صالح لمدة 14 يوم)، ومسح الجلسات المنتهية
+  // إنشاء توكن الجلسة، ومسح الجلسات المنتهية
   const token = crypto.randomBytes(48).toString('hex');
-  const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000);
   prisma.userSession.deleteMany({ where: { expiresAt: { lt: new Date() } } }).catch(() => {});
 
   await prisma.userSession.create({
     data: {
-      token,
+      token: hashToken(token),
       userId: user.id,
       expiresAt
     }
@@ -169,7 +178,7 @@ async function logout(token) {
   try {
     const prisma = db.getPrisma();
     await prisma.userSession.deleteMany({
-      where: { token: String(token).trim() }
+      where: { token: hashToken(token) }
     });
   } catch (e) {}
   return true;
@@ -182,10 +191,11 @@ async function getUserFromToken(token) {
   if (!token) return null;
   const prisma = db.getPrisma();
   const cleanToken = String(token).trim();
+  if (!/^[a-f0-9]{96}$/.test(cleanToken)) return null;
 
   const session = await prisma.userSession.findFirst({
     where: {
-      token: cleanToken,
+      token: hashToken(cleanToken),
       expiresAt: { gt: new Date() }
     },
     include: {
@@ -195,6 +205,31 @@ async function getUserFromToken(token) {
 
   if (!session || !session.user) return null;
   return formatUser(session.user);
+}
+
+/**
+ * أي كلمة سر متخزنة نص صريح (اتكتبت من pgAdmin مثلاً) بتتحول لتشفير bcrypt أول ما السيرفر يقوم.
+ */
+async function upgradePlaintextPasswords() {
+  const prisma = db.getPrisma();
+  const users = await prisma.user.findMany({ select: { id: true, password: true } });
+  let upgraded = 0;
+  for (const u of users) {
+    if (!u.password || /^\$2[aby]\$\d{2}\$/.test(u.password)) continue;
+    await prisma.user.update({ where: { id: u.id }, data: { password: hashPassword(u.password) } });
+    upgraded++;
+  }
+  if (upgraded) console.warn(`[Auth] ${upgraded} كلمة سر كانت متخزنة نص صريح واتشفرت.`);
+  return upgraded;
+}
+
+/**
+ * قفل كل جلسات مستخدم (لو حد شك إن حسابه اتسرق)
+ */
+async function revokeUserSessions(userId) {
+  const prisma = db.getPrisma();
+  const { count } = await prisma.userSession.deleteMany({ where: { userId: Number(userId) } });
+  return count;
 }
 
 /**
@@ -383,6 +418,10 @@ module.exports = {
   verifyPassword,
   login,
   logout,
+  hashToken,
+  upgradePlaintextPasswords,
+  revokeUserSessions,
+  MIN_PASSWORD_LENGTH,
   getUserFromToken,
   listUsers,
   createUser,

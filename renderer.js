@@ -190,11 +190,11 @@ function createTab(id, name) {
   const initial = name.charAt(0).toUpperCase();
 
   li.innerHTML = `
-    <div class="tab-avatar">${initial}</div>
-    <span id="tab-name-${id}" class="tab-name-text">${name}</span>
+    <div class="tab-avatar">${escapeHtml(initial)}</div>
+    <span id="tab-name-${safeId(id)}" class="tab-name-text">${escapeHtml(name)}</span>
     <div class="tab-actions">
-      <button class="tab-action-btn edit" title="تعديل" onclick="editAccount(event, '${id}')">✏️</button>
-      <button class="tab-action-btn delete" title="حذف" onclick="deleteAccount(event, '${id}')">🗑️</button>
+      <button class="tab-action-btn edit" title="تعديل" onclick="editAccount(event, '${safeId(id)}')">✏️</button>
+      <button class="tab-action-btn delete" title="حذف" onclick="deleteAccount(event, '${safeId(id)}')">🗑️</button>
     </div>
   `;
 
@@ -215,7 +215,6 @@ function createWebview(id, name) {
   webview.setAttribute('useragent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
   webview.setAttribute('preload', `file://${path.join(__dirname, 'preload.js')}`);
   webview.setAttribute('webpreferences', 'contextIsolation=false, nodeIntegration=false');
-  webview.setAttribute('allowpopups', '');
 
   // إعداد صلاحيات الـ session الخاص بهذا الحساب في Main Process
   ipcRenderer.send('setup-whatsapp-session', { partition: partitionName });
@@ -347,14 +346,14 @@ window.openWorkSchedulesModal = function() {
 
       card.innerHTML = `
         <div class="schedule-card-info">
-          <div class="schedule-card-avatar">${initial}</div>
+          <div class="schedule-card-avatar">${escapeHtml(initial)}</div>
           <div class="schedule-card-details">
-            <span class="schedule-card-name">${acc.name || 'موظف'}</span>
-            <span class="schedule-card-hours">⏰ ${hoursText}</span>
-            <span class="schedule-card-days">📅 أيام العمل: ${daysText}</span>
+            <span class="schedule-card-name">${escapeHtml(acc.name || 'موظف')}</span>
+            <span class="schedule-card-hours">⏰ ${escapeHtml(hoursText)}</span>
+            <span class="schedule-card-days">📅 أيام العمل: ${escapeHtml(daysText)}</span>
           </div>
         </div>
-        <button class="schedule-card-btn" onclick="closeWorkSchedulesModal(); editAccount(event, '${acc.id}')">✏️ تعديل المواعيد</button>
+        <button class="schedule-card-btn" onclick="closeWorkSchedulesModal(); editAccount(event, '${safeId(acc.id)}')">✏️ تعديل المواعيد</button>
       `;
       container.appendChild(card);
     }
@@ -994,7 +993,7 @@ window.openMessagesPreview = async function() {
         <div class="preview-msg-item ${isSales ? 'sales' : 'customer'}">
           <div class="msg-header">
             <span class="msg-sender">${isSales ? '💼 ' + escapeHtml(m.account_name || '') : '👤 ' + renderedCustomerLabel}</span>
-            <span class="msg-time">${m.display_time || ''}</span>
+            <span class="msg-time">${escapeHtml(m.display_time || '')}</span>
           </div>
           <div class="msg-body">${escapeHtml(m.text)}</div>
         </div>
@@ -1003,7 +1002,7 @@ window.openMessagesPreview = async function() {
     html += '</div>';
     container.innerHTML = html;
   } catch (err) {
-    container.innerHTML = `<div class="preview-error">خطأ في الجلب: ${err.message}</div>`;
+    container.innerHTML = `<div class="preview-error">خطأ في الجلب: ${escapeHtml(err.message)}</div>`;
   }
 };
 
@@ -1012,9 +1011,11 @@ window.closeMessagesModal = function() {
 };
 
 function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  if (str === null || str === undefined) return '';
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
+// معرّف الحساب بيتحط جوه onclick، فبنقبل الحروف والأرقام والشرطة بس
+function safeId(id) { return String(id || '').replace(/[^\w-]/g, ''); }
 
 // ===== Floating Toast Notifications =====
 function showToast(message, type = 'info') {
@@ -1143,11 +1144,11 @@ function renderHistoryProgress() {
   const el = document.getElementById('history-backfill-status');
   if (!el) return;
   el.innerHTML = [...historyProgressByAccount.values()].map(p => {
-    const name = p.accountName || p.accountId;
+    const name = escapeHtml(p.accountName || p.accountId);
     if (p.status === 'running') return `⏳ ${name}: ${p.done || 0}/${p.total || 0} شات · ${p.messages || 0} رسالة قديمة`;
     if (p.status === 'done') return `✅ ${name}: اتسحب السجل (${p.total || 0} شات)`;
     if (p.status === 'unavailable') return `⚠️ ${name}: نسخة واتساب مش بتسمح بالسحب`;
-    if (p.status === 'error') return `❌ ${name}: ${p.error || 'خطأ'}`;
+    if (p.status === 'error') return `❌ ${name}: ${escapeHtml(p.error || 'خطأ')}`;
     return '';
   }).filter(Boolean).join('<br>');
 }

@@ -26,16 +26,66 @@ const HOST = process.env.DASHBOARD_HOST || process.env.HOST || '127.0.0.1';
 
 // دعم الـ Reverse Proxy (Nginx على نفس السيرفر). مش بنثق في X-Forwarded-For من أي حد تاني.
 app.set('trust proxy', 'loopback');
+app.disable('x-powered-by');
 
-// معالجة JSON والطلبات
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-
-// حماية وترويسات الـ CORS
+// ===== الأمان: ترويسات المتصفح =====
+// CSP: الصفحة متقدرش تحمّل سكريبت أو تبعت بيانات لأي مكان غير السيرفر ده.
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
 app.use((req, res, next) => {
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Content-Security-Policy', req.secure ? `${CSP}; upgrade-insecure-requests` : CSP);
+  res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   next();
+});
+
+// ===== الأمان: حد للطلبات من نفس الجهاز (ضد الإغراق والتخمين) =====
+const API_RATE_WINDOW_MS = 60 * 1000;
+const API_RATE_MAX = Number(process.env.API_RATE_LIMIT_PER_MIN || 1200);
+const apiHits = new Map();
+setInterval(() => { const now = Date.now(); for (const [k, v] of apiHits) if (now - v.start > API_RATE_WINDOW_MS) apiHits.delete(k); }, API_RATE_WINDOW_MS).unref();
+app.use('/api', (req, res, next) => {
+  const now = Date.now();
+  let entry = apiHits.get(req.ip);
+  if (!entry || now - entry.start > API_RATE_WINDOW_MS) {
+    if (apiHits.size > 50000) apiHits.clear();
+    entry = { start: now, count: 0, warned: false };
+    apiHits.set(req.ip, entry);
+  }
+  if (++entry.count > API_RATE_MAX) {
+    if (!entry.warned) { entry.warned = true; console.warn(`[Security] rate limit hit from ${req.ip} on ${req.method} ${req.path}`); }
+    res.setHeader('Retry-After', '60');
+    return res.status(429).json({ success: false, error: 'طلبات كتير في وقت قصير. استنى دقيقة وجرب تاني.' });
+  }
+  next();
+});
+
+// معالجة JSON والطلبات (حجم صغير: مفيش طلب في الموقع محتاج أكتر من كده)
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: false, limit: '100kb' }));
+// JSON بايظ: رد واضح من غير تفاصيل داخلية
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) {
+    return res.status(err.type === 'entity.too.large' ? 413 : 400).json({ success: false, error: 'الطلب ده مش مظبوط.' });
+  }
+  next(err);
 });
 
 // الواجهة (web/) بعد npm run build:web. ملفات assets اسمها بيتغير مع كل نسخة، فبتتخزن في المتصفح؛ index.html لأ.
@@ -94,8 +144,15 @@ function requireBoardMember(req, res, next) {
 
 // لو اسم سيلز اتغير، بيظهر بالاسم الجديد في كل الشاشات حتى على الشاتات القديمة.
 app.use('/api', (req, res, next) => {
+  // بيانات حساسة: متتخزنش في المتصفح ولا في أي proxy
+  res.setHeader('Cache-Control', 'no-store');
   const send = res.json.bind(res);
   res.json = body => {
+    // أخطاء السيرفر (500): التفاصيل في الـ log بس، والمستخدم يشوف رسالة عامة
+    if (res.statusCode >= 500 && body && typeof body === 'object' && body.error) {
+      console.error(`[API] ${req.method} ${req.path} → ${res.statusCode}:`, body.error);
+      body = { ...body, error: 'حصلت مشكلة في السيرفر. جرب تاني بعد شوية، ولو فضلت كلّم المسؤول التقني.' };
+    }
     const named = reportService.withCurrentNames(body);
     if (!req.acceptsEncodings('gzip')) return send(named);
     // ردود الشهر بتوصل لـ 6 ميجا، والضغط بيقللها 5 مرات. مهم للموبايل.
@@ -118,12 +175,7 @@ app.use('/api', (req, res, next) => {
 
 // 1. فحص صحة الخادم
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    app: 'Whatsi Z-ray Web Dashboard',
-    retentionDays: reportService.DATA_RETENTION_DAYS,
-    time: new Date().toISOString()
-  });
+  res.json({ status: 'ok' });
 });
 
 // ===== 2. AUTH & USER MANAGEMENT ROUTES =====
@@ -142,23 +194,39 @@ function noteLoginFailure(key) {
   else entry.count++;
 }
 setInterval(() => { for (const [k, v] of loginFailures) if (Date.now() - v.first > LOGIN_WINDOW_MS) loginFailures.delete(k); }, 10 * 60 * 1000).unref();
+const loginAlerted = new Map();
+function alertLoginAttack(key, req) {
+  // تنبيه واحد كل 15 دقيقة لنفس الجهاز/الاسم
+  const last = loginAlerted.get(key) || 0;
+  if (Date.now() - last < LOGIN_WINDOW_MS) return;
+  loginAlerted.set(key, Date.now());
+  console.warn(`[Security] login blocked for ${key} (ip ${req.ip})`);
+  sendAlertWebhook(`🔐 محاولات دخول غلط كتير على واتسي (${key.startsWith('ip:') ? `من الجهاز ${req.ip}` : `على اسم المستخدم ${key.slice(5)}`}). اتقفل الدخول 15 دقيقة. لو مش انت، غيّر كلمة السر.`);
+}
 
 app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body || {};
   const ipKey = `ip:${req.ip}`;
   const userKey = `user:${String(username || '').trim().toLowerCase()}`;
+  if (typeof username !== 'string' || typeof password !== 'string' || username.length > 100 || password.length > 200) {
+    return res.status(400).json({ success: false, error: 'اكتب اسم المستخدم وكلمة السر.' });
+  }
   const wait = loginBlocked(userKey, 5) || loginBlocked(ipKey, 20);
   if (wait) {
+    alertLoginAttack(loginBlocked(userKey, 5) ? userKey : ipKey, req);
     return res.status(429).json({ success: false, error: `محاولات دخول غلط كتير. جرب تاني بعد ${wait} دقيقة.` });
   }
   try {
     const result = await authService.login(username, password);
     loginFailures.delete(userKey);
+    console.log(`[Security] login ok: ${result.user.username} from ${req.ip}`);
     res.json({ success: true, ...result });
   } catch (err) {
+    if (loginFailures.size > 50000) loginFailures.clear();
     noteLoginFailure(userKey);
     noteLoginFailure(ipKey);
-    res.status(401).json({ success: false, error: err.message });
+    console.warn(`[Security] login failed: "${String(username).slice(0, 40)}" from ${req.ip}`);
+    res.status(401).json({ success: false, error: 'اسم المستخدم أو كلمة السر غلط.' });
   }
 });
 
@@ -172,6 +240,29 @@ app.post('/api/auth/logout', authenticateRequest, async (req, res) => {
   try {
     await authService.logout(req.token);
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2.3.1. الخروج من كل الأجهزة (لو حد شك إن حسابه اتسرق)
+app.post('/api/auth/logout-all', authenticateRequest, async (req, res) => {
+  try {
+    const count = await authService.revokeUserSessions(req.user.id);
+    closeSseFor(s => s.user && s.user.id === req.user.id);
+    res.json({ success: true, count });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2.3.2. مجلس الإدارة يخرّج مستخدم من كل الأجهزة
+app.delete('/api/users/:id/sessions', authenticateRequest, requireBoardMember, async (req, res) => {
+  try {
+    const count = await authService.revokeUserSessions(req.params.id);
+    closeSseFor(s => s.user && s.user.id === Number(req.params.id));
+    console.warn(`[Security] ${req.user.username} revoked all sessions of user #${req.params.id}`);
+    res.json({ success: true, count });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -744,6 +835,25 @@ app.get('/api/model-status', authenticateRequest, requireBoardMember, (req, res)
 
 // 3.16. قناة البث اللحظي للرسائل الجديدة عبر Server-Sent Events (SSE)
 const sseClients = new Set();
+const SSE_MAX_PER_USER = 10;
+const SSE_MAX_TOTAL = 300;
+function closeSseFor(match) {
+  for (const client of sseClients) {
+    if (!match(client)) continue;
+    sseClients.delete(client);
+    try { client.end(); } catch (_) {}
+  }
+}
+// كل دقيقة: أي بث جلسته اتقفلت أو صلاحياته اتغيرت بيتقفل (المتصفح هيعيد الاتصال بالصلاحيات الجديدة)
+setInterval(async () => {
+  for (const client of [...sseClients]) {
+    try {
+      const fresh = await authService.getUserFromToken(client.sessionToken);
+      const access = u => u && JSON.stringify([u.id, u.isBoardMember, u.allAccounts, [...(u.allowedAccounts || [])].sort()]);
+      if (!fresh || access(fresh) !== access(client.user)) closeSseFor(c => c === client);
+    } catch (_) { /* الداتابيز وقعت لحظة: نسيبه للدورة الجاية */ }
+  }
+}, 60 * 1000).unref();
 
 // تذكرة البث: بتتطلب بالتوكن في الهيدر، وصالحة دقيقة واحدة ولمرة واحدة (بدل التوكن في الرابط)
 const sseTickets = new Map();
@@ -766,6 +876,9 @@ app.get('/api/live-stream', async (req, res) => {
   if (!user) {
     return res.status(401).json({ error: 'Invalid or expired SSE token' });
   }
+  const mine = [...sseClients].filter(c => c.user && c.user.id === user.id);
+  if (sseClients.size >= SSE_MAX_TOTAL) return res.status(503).json({ error: 'busy' });
+  if (mine.length >= SSE_MAX_PER_USER) closeSseFor(c => c === mine[0]); // أقدم تاب بيتقفل
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -774,6 +887,7 @@ app.get('/api/live-stream', async (req, res) => {
   res.flushHeaders();
 
   res.user = user;
+  res.sessionToken = token;
   res.write(`data: ${JSON.stringify({ type: 'connected', time: new Date().toISOString() })}\n\n`);
   sseClients.add(res);
 
@@ -974,7 +1088,8 @@ app.use((req, res) => {
 });
 
 // بدء تشغيل الخادم
-reportService.initialize().then(() => {
+reportService.initialize().then(async () => {
+  await authService.upgradePlaintextPasswords().catch(err => console.error('[Auth] password upgrade failed:', err.message));
   startRealtimeLiveTracker();
   scheduleDailyBriefsRunner();
   startCaptureAlerts();
