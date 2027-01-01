@@ -1,9 +1,10 @@
-import { CalendarDays, Check, ChevronDown, FileText, Users } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { CalendarDays, CalendarRange, Check, ChevronDown, FileText, Users } from 'lucide-react';
+import { useCallback, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { PERIODS } from '../lib/filters';
+import { PERIODS, customRange, rangeKey, rangeShort } from '../lib/filters';
 import { Segmented } from './Motion';
 import { Popover, menuItem } from './Popover';
+import { RangePicker } from './RangePicker';
 
 type Props = {
   period: string; rep: string; reps: { id: string; name: string }[];
@@ -29,13 +30,27 @@ function Select({ label, icon, value, options, onChange }: { label: string; icon
 }
 
 export function Filters({ period, rep, reps, onChange, report, noPeriod }: Props) {
+  const custom = customRange(period);
   const periods = PERIODS.map((p) => ({ value: p.key as string, label: p.label }));
-  const pick = (key: string) => onChange({ period: key === 'today' ? null : key });
+  // فيه زرارين بيفتحوا التقويم (كمبيوتر وتابلت)، وواحد بس بيبان في كل مرة.
+  const [picker, setPicker] = useState<'wide' | 'narrow' | null>(null);
+  const close = useCallback(() => setPicker(null), []);
+  const apply = (range: { from: string; to: string }) => onChange({ period: rangeKey(range.from, range.to) });
+  const pick = (key: string) => (key === 'custom' ? setPicker('narrow') : onChange({ period: key === 'today' ? null : key }));
   return (
     <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
-      {!noPeriod && <><Segmented label="الفترة" value={period} options={periods} onChange={pick} className="hidden bg-surface shadow-card xl:flex" />
-      <div className="min-w-0 sm:w-48 xl:hidden">
-        <Select label="الفترة" icon={<CalendarDays size={17} className="text-muted" aria-hidden="true" />} value={period} onChange={pick} options={periods} />
+      {!noPeriod && <><div className="relative hidden items-center gap-2 xl:flex">
+        <Segmented label="الفترة" value={custom ? '' : period} options={periods} onChange={pick} className="bg-surface shadow-card" />
+        <button type="button" aria-haspopup="dialog" aria-expanded={picker === 'wide'} aria-pressed={Boolean(custom)} onClick={() => setPicker((v) => (v === 'wide' ? null : 'wide'))}
+          className={`flex h-11 items-center gap-2 rounded-full px-4 text-sm whitespace-nowrap shadow-card transition-colors duration-150 ${custom ? 'bg-action font-medium text-on-action hover:bg-action-strong' : 'bg-surface text-muted hover:text-ink'}`}>
+          <CalendarRange size={17} aria-hidden="true" />{custom ? rangeShort(custom) : 'فترة تانية'}
+        </button>
+        <RangePicker open={picker === 'wide'} value={custom} onClose={close} onApply={apply} />
+      </div>
+      <div className="relative min-w-0 sm:w-56 xl:hidden">
+        <Select label="الفترة" icon={<CalendarDays size={17} className="text-muted" aria-hidden="true" />} value={custom ? 'custom' : period} onChange={pick}
+          options={[...periods, { value: 'custom', label: custom ? rangeShort(custom) : 'فترة تانية…' }]} />
+        <RangePicker open={picker === 'narrow'} value={custom} onClose={close} onApply={apply} align="start-0" />
       </div></>}
       <div className="min-w-0 sm:w-48">
         <Select label="السيلز" icon={<Users size={17} className="text-muted" aria-hidden="true" />} value={rep} onChange={(value) => onChange({ rep: value || null })}

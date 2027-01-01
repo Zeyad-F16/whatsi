@@ -14,8 +14,8 @@ import { OfflineNotice, PendingNotice } from '../components/Notices';
 import { Arrow, ScoreCard } from '../components/ScoreCard';
 import { SpeedDonut, typicalReply } from '../components/SpeedDonut';
 import { buildAttention, type AttentionItem } from '../lib/attention';
-import { periodRange, rangeLabel, useFilters } from '../lib/filters';
-import { cairoDay, chatsCount, count, dayLong, duration, num, shiftDay } from '../lib/format';
+import { customRange, periodRange, rangeDays, rangeKey, rangeLabel, useFilters } from '../lib/filters';
+import { cairoDay, chatsCount, count, dayLong, dayShort, duration, num, shiftDay } from '../lib/format';
 import { PACKAGES, VIOLATIONS } from '../lib/labels';
 import { CHAT_FILTERS, average, band, groupReps, hasUnanswered, isAtRisk, isCritical, isScorable, noNextStep, topViolations, type Activity, type Chat } from '../lib/qc';
 import { useApi } from '../lib/useApi';
@@ -67,7 +67,9 @@ export function Overview() {
   // refresh=0: قراءة بس. من غيرها السيرفر بيبدأ تقييم جديد بمجرد فتح الصفحة.
   const qcNow = useApi<QcChats>(`/qc-chats?refresh=0&days=${period.days}${repParam}`, version);
   const activityNow = useApi<Activity>(`/activity?period=${period.key}${repParam}`, version);
-  const trendDaysNow = period.key === 'thisMonth' ? 'month' : '7';
+  // الاتجاه: الفترة نفسها لو 7 أيام أو أكتر، وإلا 7 أيام بتخلص في آخر يوم فيها.
+  const picked = customRange(period.key);
+  const trendDaysNow = picked ? (rangeDays(picked) >= 7 ? period.key : rangeKey(shiftDay(picked.to, -6), picked.to)) : period.key === 'thisMonth' ? 'month' : '7';
   const trendNow = useApi<QcChats>(`/qc-chats?refresh=0&days=${trendDaysNow}${repParam}`, version);
   const accounts = useApi<{ accounts: { id: string; name: string }[] }>('/accounts');
   const [chart, setChart] = useState<'score' | 'chats'>('score');
@@ -88,9 +90,11 @@ export function Overview() {
   const reps = useMemo(() => groupReps(chats ?? []), [chats]);
   const days = useMemo(() => {
     const today = cairoDay();
-    const first = trendDays === 'month' ? `${today.slice(0, 8)}01` : shiftDay(today, -6);
+    const span = customRange(trendDays);
+    const first = span ? span.from : trendDays === 'month' ? `${today.slice(0, 8)}01` : shiftDay(today, -6);
+    const last = span ? span.to : today;
     const out: Day[] = [];
-    for (let day = first; day <= today; day = shiftDay(day, 1)) {
+    for (let day = first; day <= last; day = shiftDay(day, 1)) {
       const own = (trendChats ?? []).filter((c) => cairoDay(c.lastAt) === day);
       const scores = own.filter(isScorable).map((c) => c.score ?? 0);
       out.push({ day, score: average(own), chats: own.length, good: scores.filter((s) => s >= 65).length, mid: scores.filter((s) => s >= 45 && s < 65).length, weak: scores.filter((s) => s < 45).length,
@@ -146,11 +150,14 @@ export function Overview() {
   const critical = chats.filter(isCritical).length;
   const unanswered = chats.filter(hasUnanswered).length;
   const noNext = chats.filter(noNextStep).length;
-  const short = !['last7days', 'thisMonth'].includes(shown);
+  const shownRange = customRange(shown);
+  const short = shownRange ? rangeDays(shownRange) < 7 : !['last7days', 'thisMonth'].includes(shown);
   const diff = short && score !== null && trendScore !== null ? score - trendScore : null;
-  const scoreNote = score === null ? 'الكلام مش كفاية للحكم' : diff === null ? `من ${chatsCount(scoredCount)}` : diff === 0 ? 'زي متوسط آخر 7 أيام' : `${diff > 0 ? 'أعلى' : 'أقل'} من متوسط آخر 7 أيام بـ ${Math.abs(diff)}`;
+  const trendSpan = customRange(trendDays);
+  const trendName = trendSpan ? `7 أيام لحد ${dayShort(trendSpan.to)}` : 'آخر 7 أيام';
+  const scoreNote = score === null ? 'الكلام مش كفاية للحكم' : diff === null ? `من ${chatsCount(scoredCount)}` : diff === 0 ? `زي متوسط ${trendName}` : `${diff > 0 ? 'أعلى' : 'أقل'} من متوسط ${trendName} بـ ${Math.abs(diff)}`;
   const byDay = (key: 'critical' | 'unanswered' | 'noNext') => days.map((d) => ({ day: d.day, value: d[key], on: d.day >= range.from && d.day <= range.to }));
-  const sparkNote = trendDays === 'month' ? 'الشهر ده' : 'آخر 7 أيام';
+  const sparkNote = trendDays === 'month' ? 'الشهر ده' : trendSpan ? rangeLabel(trendSpan) : 'آخر 7 أيام';
   const violations = topViolations(chats).slice(0, 5);
   const committedValue = chats.filter((c) => c.qc.deal?.status === 'committed').reduce((sum, c) => sum + (PACKAGES[c.qc.packageDiscussed ?? '']?.price ?? 0), 0);
   const atRisk = chats.filter(isAtRisk).length;

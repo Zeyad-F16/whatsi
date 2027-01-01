@@ -361,7 +361,32 @@ function getCairoDayStart(daysAgo = 0, now = new Date()) {
   return getCairoDateRange(date)[0];
 }
 
+// فترة يختارها المستخدم: «2026-12-01_2026-12-15» (من أول يوم لآخر يوم، بتوقيت مصر).
+const MAX_RANGE_DAYS = 92;
+function shiftDay(date, days) {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+function parseRangePeriod(period) {
+  const match = /^(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})$/.exec(String(period || ''));
+  if (!match) return null;
+  const real = day => { const t = Date.parse(`${day}T00:00:00Z`); return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === day; };
+  let [, from, to] = match;
+  if (!real(from) || !real(to)) return null;
+  if (from > to) [from, to] = [to, from];
+  const today = getLocalDateString();
+  if (from > today) return null;
+  if (to > today) to = today;
+  if (from < shiftDay(to, -(MAX_RANGE_DAYS - 1))) from = shiftDay(to, -(MAX_RANGE_DAYS - 1));
+  return { from, to, key: `${from}_${to}` };
+}
+
 function getReportRange(period = 'today', date = null) {
+  const custom = parseRangePeriod(period);
+  if (custom) {
+    const end = getCairoDateRange(custom.to)[1];
+    return [getCairoDateRange(custom.from)[0], new Date(Math.min(Date.parse(end), Date.now())).toISOString()];
+  }
   if (period === 'thisMonth') return [getCairoMonthStart(), new Date().toISOString()];
   // كل الفترات أيام كاملة بتوقيت مصر تبدأ 12 ص: 7 أيام = النهارده + 6 أيام قبله، 48 ساعة = امبارح + النهارده.
   if (period === 'last7days') return [getCairoDayStart(Math.min(7, DATA_RETENTION_DAYS) - 1), new Date().toISOString()];
@@ -1690,7 +1715,7 @@ async function getQcSummary({ since, accountIds = null } = {}) {
  * كل الأسئلة اللي الطلاب سألوها والسيلز مجاوبش عليها صح، أو إجابتها مش موجودة في الـ Playbook.
  * مستخرجة من تقييم QC المحفوظ لكل شات (بدون أي طلب لـ Gemini).
  */
-async function getUnansweredQuestions({ since, accountIds = null, onlyMissingFromPlaybook = false, limit = 500 } = {}) {
+async function getUnansweredQuestions({ since, until = null, accountIds = null, onlyMissingFromPlaybook = false, limit = 500 } = {}) {
   const sinceDate = since ? new Date(since) : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
   const accountFilter = Array.isArray(accountIds) ? Prisma.sql`AND cp.account_id IN (${Prisma.join(accountIds.length ? accountIds : ['__none__'])})` : Prisma.sql``;
   const playbookFilter = onlyMissingFromPlaybook ? Prisma.sql`AND COALESCE((q.item->>'inPlaybook')::boolean, false) = false` : Prisma.sql``;
@@ -1702,7 +1727,7 @@ async function getUnansweredQuestions({ since, accountIds = null, onlyMissingFro
     FROM chat_qc cp
     LEFT JOIN customer_profiles pr ON pr.chat_id = cp.chat_id
     CROSS JOIN LATERAL jsonb_array_elements(COALESCE(cp.qc_payload->'unansweredQuestions', '[]'::jsonb)) AS q(item)
-    WHERE cp.qc_evaluated_at >= ${sinceDate} ${accountFilter} ${playbookFilter}
+    WHERE cp.qc_evaluated_at >= ${sinceDate} ${until ? Prisma.sql`AND cp.qc_evaluated_at < ${new Date(until)}` : Prisma.sql``} ${accountFilter} ${playbookFilter}
     ORDER BY cp.qc_evaluated_at DESC
     LIMIT ${Math.max(1, Math.min(2000, Number(limit) || 500))}
   `);
@@ -1828,7 +1853,7 @@ module.exports = {
   completeAudioJob, markAudioJobForRetry, getAudioJobState, updateAudioFilePath, updateAudioTranscript,
   getAudioMessages: filtered(getAudioMessages), getCustomerNumbers: filtered(getCustomerNumbers), getTodayMessages: filtered(getTodayMessages),
   formatMessagesForGemini, buildReportInputManifest, getTodayStats, clearTodayMessages, purgeExpiredData,
-  getLocalDateString, getPool, formatPhoneNumber, getCairoMonthStart, getReportRange, realCustomerName, isNonCustomerChatId, updateCustomerPhoneForChat,
+  getLocalDateString, getPool, formatPhoneNumber, getCairoMonthStart, getReportRange, parseRangePeriod, MAX_RANGE_DAYS, realCustomerName, isNonCustomerChatId, updateCustomerPhoneForChat,
   getDailyReportRevision, getCachedDailyReport, storeDailyReportCache,
   recordGeminiUsage, REPORT_PROMPT_VERSION, getLeadFollowupContacts, saveSalesDailyScores, getMonthlySalesScores,
   DATA_RETENTION_DAYS, DATA_RETENTION_MS,

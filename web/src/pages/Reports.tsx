@@ -9,7 +9,7 @@ import { Filters } from '../components/Filters';
 import { Reveal } from '../components/Motion';
 import { api, saveFile } from '../lib/api';
 import type { Attendance } from '../lib/attendance';
-import { periodRange, rangeLabel, useFilters } from '../lib/filters';
+import { periodRange, rangeDays, rangeLabel, useFilters } from '../lib/filters';
 import type { Activity, Chat } from '../lib/qc';
 import { useApi } from '../lib/useApi';
 import { repsCsv } from './report/csv';
@@ -80,7 +80,7 @@ export function Reports() {
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-action p-5 text-on-action sm:p-6">
           <div>
             <p className="text-lg font-medium">تقرير {kind === 'full' ? 'تفصيلي' : 'ملخص'}، {who}</p>
-            <p className="text-on-action-muted">{range}{kind === 'full' && !rep && period.key === 'thisMonth' ? '. الملف هيبقى طويل، اختار سيلز واحد لو عايزه أقصر.' : ''}</p>
+            <p className="text-on-action-muted">{range}{kind === 'full' && !rep && rangeDays(periodRange(period.key)) > 14 ? '. الملف هيبقى طويل، اختار سيلز واحد لو عايزه أقصر.' : ''}</p>
           </div>
           <button type="button" onClick={open} className="flex h-12 w-full items-center justify-center gap-2 rounded-md bg-surface px-6 text-base font-medium text-ink transition-colors hover:bg-track sm:w-auto">فتح التقرير<ArrowLeft size={18} aria-hidden="true" /></button>
         </div>

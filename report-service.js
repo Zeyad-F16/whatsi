@@ -236,6 +236,13 @@ function getAccountScheduleMapSync() {
   return new Map();
 }
 
+const FIXED_PERIODS = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'];
+/** الفترة اللي جاية من الرابط: واحدة من الثابتة، أو «من_لـ» زي 2026-12-01_2026-12-15. */
+function cleanPeriod(period, fallback = 'today') {
+  if (FIXED_PERIODS.includes(period)) return period;
+  return db.parseRangePeriod(period)?.key || fallback;
+}
+
 function shiftDateByDays(dateString, days) {
   const [year, month, day] = String(dateString).split('-').map(Number);
   const date = new Date(Date.UTC(year, month - 1, day + days));
@@ -556,12 +563,14 @@ async function loadUnreadByChat() {
  */
 async function getPeriodActivity({ period = 'today', accountId = null, allowedAccountIds = null } = {}) {
   await initialize();
-  period = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'].includes(period) ? period : 'today';
+  period = cleanPeriod(period);
   const [startIso, endIso] = db.getReportRange(period);
   const periodStart = Date.parse(startIso);
   const periodEnd = Math.min(Date.parse(endIso), Date.now());
   // نفس نافذة التقرير: يومين على الأقل، عشان الطالب اللي بعت امبارح ولسه مستني يبان النهارده.
-  const metricsPeriod = ['last7days', 'thisMonth'].includes(period) ? period : 'last48h';
+  const custom = db.parseRangePeriod(period);
+  const metricsPeriod = custom ? `${shiftDateByDays(custom.from, -1)}_${custom.to}`
+    : ['last7days', 'thisMonth'].includes(period) ? period : 'last48h';
   const [stats, messages, audioRows, unreadByChat] = await Promise.all([
     getTodayStats(null, accountId, period, allowedAccountIds),
     db.getTodayMessages(accountId, null, metricsPeriod),
@@ -586,7 +595,7 @@ async function getPeriodActivity({ period = 'today', accountId = null, allowedAc
 /** كل فويسات الفترة بالتفريغ والنبرة، لشاشة التنبيهات. قراءة بس زي getPeriodActivity. */
 async function getPeriodVoices({ period = 'today', accountId = null, allowedAccountIds = null } = {}) {
   await initialize();
-  period = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'].includes(period) ? period : 'today';
+  period = cleanPeriod(period);
   const isExcluded = buildExclusionTest();
   const rows = (await db.getAudioMessages(accountId, null, period))
     .filter(row => !isExcluded(row) && (!Array.isArray(allowedAccountIds) || allowedAccountIds.includes(String(row.account_id))));
@@ -1516,6 +1525,11 @@ async function runDailyBriefsUpdate(dateStr) {
 }
 
 function periodWindow(days) {
+  const custom = db.parseRangePeriod(days);
+  if (custom) {
+    const [since, until] = db.getReportRange(custom.key);
+    return { since: new Date(since), until: custom.to >= db.getLocalDateString() ? null : new Date(until) };
+  }
   if (days === 'month') return { since: new Date(db.getCairoMonthStart()), until: null };
   if (days === 'yesterday') {
     const [start, end] = getCairoDateRange(shiftDateByDays(db.getLocalDateString(), -1));
@@ -1644,20 +1658,22 @@ function startQcBackfill({ days = 365 } = {}) {
 
 async function getUnansweredQuestions({ days = 7, allowedAccountIds = null, onlyMissingFromPlaybook = false } = {}) {
   await initialize();
-  const since = periodWindow((days === 'month' || days === 'yesterday') ? days : Math.max(1, Math.min(90, Number(days) || 7))).since;
-  return await db.getUnansweredQuestions({ since, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null, onlyMissingFromPlaybook });
+  const custom = db.parseRangePeriod(days);
+  const { since, until } = periodWindow(custom ? custom.key : (days === 'month' || days === 'yesterday') ? days : Math.max(1, Math.min(90, Number(days) || 7)));
+  // التقييم بيتعمل بعد الشات بشوية، فآخر يوم في الفترة ليه يوم زيادة.
+  return await db.getUnansweredQuestions({ since, until: custom && until ? new Date(until.getTime() + 86400000) : null, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null, onlyMissingFromPlaybook });
 }
 
 async function getQcSummary({ days = 7, allowedAccountIds = null } = {}) {
   await initialize();
-  const since = periodWindow((days === 'month' || days === 'yesterday') ? days : Math.max(1, Math.min(90, Number(days) || 7))).since;
+  const custom = db.parseRangePeriod(days);
+  const since = periodWindow(custom ? custom.key : (days === 'month' || days === 'yesterday') ? days : Math.max(1, Math.min(90, Number(days) || 7))).since;
   return await db.getQcSummary({ since, accountIds: Array.isArray(allowedAccountIds) ? allowedAccountIds : null });
 }
 
 
 // ─── تقرير المدير المفصّل (PDF) ────────────────────────────────────────────────
 // يوم بيوم لكل سيلز: أول وآخر رسالة مقارنة بمواعيده، سرعة الرد، الشاتات وتقييمها، الصفقات والمخالفات.
-const MANAGER_PERIODS = ['today', 'yesterday', 'last48h', 'last7days', 'thisMonth'];
 const PERIOD_TO_DAYS = { today: 1, yesterday: 'yesterday', last48h: 2, last7days: 7, thisMonth: 'month' };
 const PERIOD_LABELS = { today: 'اليوم', yesterday: 'أمس', last48h: 'أمس واليوم', last7days: 'آخر 7 أيام', thisMonth: 'الشهر الحالي' };
 const WEEKDAY_NAMES = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
@@ -1776,7 +1792,9 @@ function overlapMs(intervals, from, to) {
 
 async function buildManagerReport({ period = 'last7days', accountId = null, allowedAccountIds = null } = {}) {
   await initialize();
-  period = MANAGER_PERIODS.includes(period) ? period : 'last7days';
+  period = cleanPeriod(period, 'last7days');
+  const custom = db.parseRangePeriod(period);
+  const periodDays = custom ? period : PERIOD_TO_DAYS[period];
   const [startIso, endIso] = db.getReportRange(period);
   const startMs = Date.parse(startIso), endMs = Date.parse(endIso);
   const nowMs = Date.now();
@@ -1793,8 +1811,8 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   const [messages, audioRows, qcChats, questions] = await Promise.all([
     db.getTodayMessages(accountId || null, null, period),
     db.getAudioMessages(accountId || null, null, period),
-    getQcChats({ days: PERIOD_TO_DAYS[period], allowedAccountIds, accountId }),
-    getUnansweredQuestions({ days: PERIOD_TO_DAYS[period], allowedAccountIds })
+    getQcChats({ days: periodDays, allowedAccountIds, accountId }),
+    getUnansweredQuestions({ days: periodDays, allowedAccountIds })
   ]);
   const textRows = messages.filter(keep);
   const voiceRows = audioRows.filter(keep);
@@ -1831,13 +1849,15 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
     if (!shifts.has(id)) shifts.set(id, shiftFor(schedules.has(id) ? schedules.get(id) : DEFAULT_SCHEDULE));
     return shifts.get(id);
   };
-  // «امبارح» بيقف عند 12 بالليل، فشيفت الليل محتاج باقي رسايله من النهارده.
-  if (period === 'yesterday') {
+  // «امبارح» أو فترة خلصت بتقف عند 12 بالليل، فشيفت الليل محتاج باقي رسايله من اليوم اللي بعدها.
+  const endsBeforeToday = period === 'yesterday' || (custom && custom.to < db.getLocalDateString());
+  if (endsBeforeToday) {
+    const nextDay = shiftDateByDays(cairoParts(endMs - 1).date, 1);
     const night = [...new Set([...schedules.keys()])].filter(id => shiftOf(id).cut && (!accountIds || accountIds.includes(id)));
     await Promise.all(night.map(async id => {
       const until = endMs + shiftOf(id).cut * 60000;
       const early = r => keep(r) && Date.parse(r.timestamp) >= endMs && Date.parse(r.timestamp) < until;
-      const [moreText, moreVoice] = await Promise.all([db.getTodayMessages(id, null, 'today'), db.getAudioMessages(id, null, 'today')]);
+      const [moreText, moreVoice] = await Promise.all([db.getTodayMessages(id, nextDay, 'today'), db.getAudioMessages(id, nextDay, 'today')]);
       textRows.push(...moreText.filter(early));
       voiceRows.push(...moreVoice.filter(early));
     }));
@@ -2239,7 +2259,7 @@ async function buildManagerReport({ period = 'last7days', accountId = null, allo
   }
   out.sort((a, b) => (b.totals.salesMsgs - a.totals.salesMsgs));
   return {
-    success: true, period, periodLabel: PERIOD_LABELS[period], singleRep: Boolean(accountId),
+    success: true, period, periodLabel: PERIOD_LABELS[period] || (custom.from === custom.to ? custom.from.split('-').reverse().join('/') : `من ${custom.from.split('-').reverse().join('/')} لـ ${custom.to.split('-').reverse().join('/')}`), singleRep: Boolean(accountId),
     policy: { start: minutesToLabel(hhmmToMinutes(DEFAULT_SCHEDULE.start)), end: minutesToLabel(hhmmToMinutes(DEFAULT_SCHEDULE.end)), offDay: 'الجمعة', graceMin: ATTENDANCE_GRACE_MIN, idleGapMin: IDLE_GAP_MIN, extraMin: EXTRA_MIN, sessionGapMin: SESSION_GAP_MIN },
     from: startIso, to: endIso, fromLabel: formatCairoDateTime(new Date(startMs)), toLabel: formatCairoDateTime(new Date(endMs)),
     generatedAt: formatCairoDateTime(new Date()), days, reps: out
